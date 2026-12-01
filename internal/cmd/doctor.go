@@ -44,7 +44,7 @@ Town root protection:
 
 Infrastructure checks:
   - stale-binary             Check if gt binary is up to date with repo
-  - beads-binary             Check that beads (bd) is installed and meets minimum version
+  - beads-binary             Check that beads (bd) is installed and matches gt's beads version
   - daemon                   Check if daemon is running (fixable)
   - boot-health              Check Boot watchdog health (vet mode)
   - town-beads-config        Verify town .beads/config.yaml exists (fixable)

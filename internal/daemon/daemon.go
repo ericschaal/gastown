@@ -11,8 +11,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
-	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -152,10 +150,6 @@ const (
 	// Configurable via operational.daemon.doctor_mol_cooldown.
 	doctorMolCooldown = 5 * time.Minute
 )
-
-const beadsModulePath = "github.com/steveyegge/beads"
-
-var semverPattern = regexp.MustCompile(`v?(\d+\.\d+\.\d+)`)
 
 func daemonPathCandidates(home, exePath string) []string {
 	candidates := make([]string, 0, 5)
@@ -1138,35 +1132,6 @@ type beadsDBAccessor interface {
 	DB() *sql.DB
 }
 
-// embeddedBeadsVersion returns the semver of the beads module linked into this binary.
-// Empty string means build info did not include a parseable module version.
-func embeddedBeadsVersion() string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return ""
-	}
-	for _, dep := range info.Deps {
-		if dep.Path != beadsModulePath {
-			continue
-		}
-		if dep.Replace != nil {
-			if version := normalizeSemver(dep.Replace.Version); version != "" {
-				return version
-			}
-		}
-		return normalizeSemver(dep.Version)
-	}
-	return ""
-}
-
-func normalizeSemver(version string) string {
-	matches := semverPattern.FindStringSubmatch(version)
-	if len(matches) != 2 {
-		return ""
-	}
-	return matches[1]
-}
-
 func checkBeadsStoreCompatibility(ctx context.Context, stores map[string]beadsdk.Storage, binaryBeadsVersion string) error {
 	if len(stores) == 0 {
 		return nil
@@ -2100,7 +2065,7 @@ func (d *Daemon) openBeadsStores() (map[string]beadsdk.Storage, error) {
 		return nil, nil
 	}
 
-	if err := checkBeadsStoreCompatibility(d.ctx, stores, embeddedBeadsVersion()); err != nil {
+	if err := checkBeadsStoreCompatibility(d.ctx, stores, deps.EmbeddedBeadsVersion()); err != nil {
 		closeBeadsStores(d.logger, stores)
 		return nil, err
 	}
