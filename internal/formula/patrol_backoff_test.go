@@ -329,7 +329,7 @@ func TestDeaconPatrolHasHeartbeatSteps(t *testing.T) {
 	// There should be a mid-cycle heartbeat step
 	foundMid := false
 	foundPreAwait := false
-	foundMandatoryHandoff := false
+	foundInSessionLoop := false
 	for _, step := range f.Steps {
 		if step.ID == "heartbeat-mid" {
 			foundMid = true
@@ -342,8 +342,15 @@ func TestDeaconPatrolHasHeartbeatSteps(t *testing.T) {
 			if !strings.Contains(step.Description, "gt deacon heartbeat") {
 				t.Error("loop-or-exit step must refresh heartbeat before await-signal")
 			}
-			if strings.Contains(step.Description, "gt handoff -s") && strings.Contains(step.Description, "mandatory") {
-				foundMandatoryHandoff = true
+			// The Deacon loops in-session at low context and hands off only at
+			// high context. A mandatory per-cycle handoff made it pay for a new
+			// session plus gt prime every cycle (gt-dh6).
+			if strings.Contains(step.Description, "Continue executing from the first step") &&
+				strings.Contains(step.Description, "Do NOT end your turn at the prompt after `gt patrol report`") {
+				foundInSessionLoop = true
+			}
+			if strings.Contains(step.Description, "mandatory even when context is low") {
+				t.Error("loop-or-exit must not require a handoff when context is low (gt-dh6)")
 			}
 			heartbeatPos := strings.Index(step.Description, "gt deacon heartbeat \"pre-await checkpoint\"")
 			awaitPos := strings.Index(step.Description, "gt mol step await-signal")
@@ -360,7 +367,27 @@ func TestDeaconPatrolHasHeartbeatSteps(t *testing.T) {
 	if !foundPreAwait {
 		t.Error("deacon patrol formula must refresh heartbeat again before await-signal")
 	}
-	if !foundMandatoryHandoff {
-		t.Error("deacon patrol formula must require gt handoff after patrol report")
+	if !foundInSessionLoop {
+		t.Error("deacon loop-or-exit must continue the next patrol cycle in-session and not stop at the prompt after gt patrol report")
+	}
+}
+
+// TestFormulasDoNotUseGtContextUsage verifies no embedded formula tells an
+// agent to run `gt context --usage`. That command does not exist; the Deacon
+// patrol called it in context-check and, with no figure to go on, handed off
+// every cycle (gt-dh6).
+func TestFormulasDoNotUseGtContextUsage(t *testing.T) {
+	entries, err := formulasFS.ReadDir("formulas")
+	if err != nil {
+		t.Fatalf("reading embedded formulas: %v", err)
+	}
+	for _, e := range entries {
+		content, err := formulasFS.ReadFile("formulas/" + e.Name())
+		if err != nil {
+			t.Fatalf("reading %s: %v", e.Name(), err)
+		}
+		if strings.Contains(string(content), "gt context --usage") {
+			t.Errorf("%s references nonexistent command \"gt context --usage\"", e.Name())
+		}
 	}
 }

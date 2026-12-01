@@ -1164,20 +1164,24 @@ id = "context-check"
 title = "Check own context limit"
 needs = ["patrol-cleanup"]
 description = """
-Check own context limit.
+Decide whether this session continues patrolling or hands off.
 
-The Deacon runs in a Claude session with finite context. Check if approaching the limit:
+There is no command that reports your context usage. Judge it yourself, and
+treat a fresh session as costly: every handoff pays for a new session plus
+`gt prime`. Continuing is the default.
 
-```bash
-gt context --usage
-```
+**Context is HIGH (hand off at loop-or-exit) only if any of these hold:**
+- You have completed about 20 patrol cycles in this session (track this as
+  `patrol_count` in `deacon/state.json`, as the Deacon role context describes)
+- This cycle included an extraordinary action: processing a LIFECYCLE request,
+  remediating a down agent, handling an escalation, or anything else that
+  consumed significant context
+- You notice you are losing track of earlier conversation
 
-If context is high (>80%), prepare for handoff:
-- Summarize current state
-- Note any pending work
-- Write handoff to molecule state
+**Otherwise context is LOW**: continue patrolling in this session.
 
-This enables the Deacon to burn and respawn cleanly."""
+If context is HIGH, note anything the next session needs (pending work,
+in-flight remediation) for the handoff message in loop-or-exit."""
 
 [[steps]]
 id = "loop-or-exit"
@@ -1261,22 +1265,23 @@ gt patrol report --summary "<brief summary>" \
 The --steps flag is REQUIRED. List ALL 26 steps with their actual status.
 Steps you executed get OK, steps you skipped get SKIP.
 This closes the current patrol wisp and automatically creates a new one.
-4. Hand off immediately so a fresh Deacon session picks up the newly-created
-   patrol wisp from the hook:
-```bash
-gt handoff -s "Deacon patrol handoff" -m "Patrol cycle reported; continue with the newly-created patrol wisp from hook."
-```
+4. Continue executing from the first step (heartbeat) of the new patrol cycle,
+   in this same session. Do not hand off when context is LOW.
 
-Do NOT end your turn at the prompt after `gt patrol report`. The handoff is
-mandatory even when context is low; otherwise the patrol loop can stall between
-cycles with work waiting on the hook.
+Do NOT end your turn at the prompt after `gt patrol report`. The new patrol
+wisp is waiting on your hook; if you stop at the prompt, the patrol loop stalls
+until the daemon notices the stale heartbeat.
 
-**If context HIGH** (approaching limit):
-1. Include notable observations in the same handoff message:
+**If context HIGH** (per context-check):
+1. Run `gt patrol report` as above, so the new patrol wisp is on the hook
+2. Hand off, including notable observations:
 ```bash
 gt handoff -s "Deacon patrol handoff" -m "<observations>"
 ```
-2. Exit cleanly - the daemon will respawn a fresh Deacon session
+3. The fresh Deacon session picks up the new patrol wisp from the hook
 
-**IMPORTANT**: You must either report and loop (context LOW) or exit (context HIGH).
-Never leave the session idle without work on your hook."""
+**NOTE (gt-058d)**: `gt handoff` enforces a minimum 2-minute cooldown between
+handoffs, sleeping until it expires. This prevents tight restart loops.
+
+**IMPORTANT**: You must either report and loop (context LOW) or report and hand
+off (context HIGH). Never leave the session idle at the prompt."""
