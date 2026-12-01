@@ -24,9 +24,14 @@ var agentsResolveCmd = &cobra.Command{
 	Short: "Resolve the active agent bead for a role",
 	Long: `Resolve the active agent bead for a role.
 
-The resolver searches the current rig database and the town database across
-both durable issues and ephemeral wisps. It prefers the current rig's wisp
-record, then rig issue, town wisp, and town issue. Closed beads are ignored.`,
+The resolver searches the town database and the current rig database across
+both durable issues and ephemeral wisps. Agent beads live in the town database
+by design, so it prefers the town wisp record, then town issue, rig wisp, and
+rig issue. Closed beads are ignored.
+
+A match found only in the rig database is a legacy rig-local agent bead. It is
+still returned, with a warning on stderr, because gt agents state and the
+await-signal/await-event --agent-bead paths operate on the town database.`,
 	RunE: runAgentsResolve,
 }
 
@@ -73,9 +78,12 @@ func runAgentsResolve(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("getting working directory: %w", err)
 	}
-	currentBeadsDir, err := resolveAgentTrackingBeadsDir()
-	if err != nil {
-		return err
+	// The cwd-local DB is optional: from the town root, or anywhere the town
+	// DB is reachable, the town candidates alone are enough.
+	inTown := beads.FindTownRoot(cwd) != ""
+	currentBeadsDir, cwdErr := resolveCwdLocalBeadsDir()
+	if cwdErr != nil && !inTown {
+		return cwdErr
 	}
 
 	candidates, err := findAgentBeadCandidates(cwd, currentBeadsDir)
@@ -108,8 +116,9 @@ func runAgentsResolve(cmd *cobra.Command, _ []string) error {
 		}
 		return fmt.Errorf("%s", message)
 	}
-	if rig != "" && agentBeadSourceIsTown(match.Source) && !agentsResolveJSON {
-		return fmt.Errorf("agent bead %s was found only in %s; patrol await/state commands require a rig-local agent bead", match.ID, match.Source)
+	if inTown && !agentBeadSourceIsTown(match.Source) && !agentsResolveQuiet && !agentsResolveJSON {
+		fmt.Fprintf(cmd.ErrOrStderr(), "warning: agent bead %s was found only in %s (%s); agent beads belong in the town database, and gt agents state / await --agent-bead will not see it\n",
+			match.ID, match.Source, match.BeadsDir)
 	}
 
 	if agentsResolveJSON {
@@ -125,30 +134,47 @@ func runAgentsResolve(cmd *cobra.Command, _ []string) error {
 	return nil
 }
 
+// findAgentBeadCandidates loads agent beads from the town database (the
+// canonical home of agent beads) and, when cwd resolves to a different
+// database, from that rig database as well. currentBeadsDir may be empty.
+// When cwd is the town itself, its beads are labelled as town sources.
 func findAgentBeadCandidates(cwd, currentBeadsDir string) ([]agentBeadCandidate, error) {
 	var candidates []agentBeadCandidate
+
+	townBeadsDir := ""
+	if townRoot := beads.FindTownRoot(cwd); townRoot != "" {
+		townBeadsDir = beads.ResolveBeadsDir(beads.GetTownBeadsPath(townRoot))
+	}
+
+	if townBeadsDir != "" {
+		townCandidates, err := loadAgentBeadsFromDir(townBeadsDir, agentSourceTownIssues, agentSourceTownWisps)
+		if err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, townCandidates...)
+	}
+
+	if currentBeadsDir == "" || (townBeadsDir != "" && sameBeadsDir(townBeadsDir, currentBeadsDir)) {
+		return candidates, nil
+	}
 
 	rigCandidates, err := loadAgentBeadsFromDir(currentBeadsDir, agentSourceRigIssues, agentSourceRigWisps)
 	if err != nil {
 		return nil, err
 	}
 	candidates = append(candidates, rigCandidates...)
-
-	townRoot := beads.FindTownRoot(cwd)
-	if townRoot == "" {
-		return candidates, nil
-	}
-	townBeadsDir := beads.ResolveBeadsDir(beads.GetTownBeadsPath(townRoot))
-	if townBeadsDir == "" || filepath.Clean(townBeadsDir) == filepath.Clean(currentBeadsDir) {
-		return candidates, nil
-	}
-
-	townCandidates, err := loadAgentBeadsFromDir(townBeadsDir, agentSourceTownIssues, agentSourceTownWisps)
-	if err != nil {
-		return nil, err
-	}
-	candidates = append(candidates, townCandidates...)
 	return candidates, nil
+}
+
+// sameBeadsDir reports whether two beads directories are the same location,
+// tolerating symlinked path prefixes (e.g. /var vs /private/var on macOS).
+func sameBeadsDir(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
 }
 
 func loadAgentBeadsFromDir(beadsDir string, issueSource, wispSource agentBeadSource) ([]agentBeadCandidate, error) {
@@ -259,14 +285,16 @@ func pickBestAgentBead(candidates []agentBeadCandidate) (*agentBeadCandidate, er
 }
 
 func agentBeadSourceRank(source agentBeadSource) int {
+	// Town first: agent beads live in the town DB, and the state/await
+	// commands only operate there, so a stale rig-local copy must not win.
 	switch source {
-	case agentSourceRigWisps:
-		return 0
-	case agentSourceRigIssues:
-		return 1
 	case agentSourceTownWisps:
-		return 2
+		return 0
 	case agentSourceTownIssues:
+		return 1
+	case agentSourceRigWisps:
+		return 2
+	case agentSourceRigIssues:
 		return 3
 	default:
 		return 99
