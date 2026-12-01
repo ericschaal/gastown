@@ -34,8 +34,8 @@ func TestAcceptWorkspaceTrustDialog_NoDialog(t *testing.T) {
 	}
 }
 
-// TestAcceptWorkspaceTrustDialog_DetectsDialog verifies that when trust dialog
-// text appears in the pane, it is detected and accepted (Enter key sent).
+// TestAcceptWorkspaceTrustDialog_DetectsDialog verifies that when a trust
+// dialog with "Yes" selected is shown, it is detected and accepted.
 func TestAcceptWorkspaceTrustDialog_DetectsDialog(t *testing.T) {
 	tm := newTestTmux(t)
 	sessionName := "gt-test-trust-dlg-" + t.Name()
@@ -46,20 +46,39 @@ func TestAcceptWorkspaceTrustDialog_DetectsDialog(t *testing.T) {
 	}
 	defer func() { _ = tm.KillSession(sessionName) }()
 
-	// Simulate the trust dialog by echoing its text into the pane
-	if err := tm.SendKeys(sessionName, "echo 'Quick safety check - do you trust this folder?'"); err != nil {
+	// Simulate the trust dialog. The trailing sleep keeps a shell prompt from
+	// rendering below it (which would mark the dialog as stale).
+	if err := tm.SendKeys(sessionName, `printf 'Quick safety check\n\xe2\x9d\xaf 1. Yes, I trust this folder\n  2. No, exit\n'; sleep 30`); err != nil {
 		t.Fatalf("SendKeys: %v", err)
 	}
-	// Give the echo a moment to execute
 	time.Sleep(300 * time.Millisecond)
 
-	err := tm.AcceptWorkspaceTrustDialog(sessionName)
-	if err != nil {
+	if err := tm.AcceptWorkspaceTrustDialog(sessionName); err != nil {
 		t.Fatalf("AcceptWorkspaceTrustDialog: %v", err)
 	}
+}
 
-	// Verify that Enter was sent (we can't easily verify the exact keypress,
-	// but the function should return without error after detecting the dialog)
+// TestAcceptWorkspaceTrustDialog_RefusesUnverifiedNo verifies that when "No,
+// exit" is selected and the cursor never moves onto "Yes" (static text), the
+// function gives up with an error instead of pressing Enter on "No" (gt-38x).
+func TestAcceptWorkspaceTrustDialog_RefusesUnverifiedNo(t *testing.T) {
+	tm := newTestTmux(t)
+	sessionName := "gt-test-trust-no-" + t.Name()
+
+	_ = tm.KillSession(sessionName)
+	if err := tm.NewSession(sessionName, ""); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer func() { _ = tm.KillSession(sessionName) }()
+
+	if err := tm.SendKeys(sessionName, `printf 'Quick safety check\n\xe2\x9d\xaf 1. No, exit\n  2. Yes, I trust this folder\n'; sleep 30`); err != nil {
+		t.Fatalf("SendKeys: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	if err := tm.AcceptWorkspaceTrustDialog(sessionName); err == nil {
+		t.Fatal("expected error when cursor cannot be verified on the trust option")
+	}
 }
 
 // TestAcceptWorkspaceTrustDialog_DetectsCodexDialog verifies that Codex's
@@ -225,6 +244,171 @@ func TestContainsWorkspaceTrustDialog(t *testing.T) {
 	}
 }
 
+func TestDecideTrustDialogAction(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		content string
+		want    trustDialogAction
+	}{
+		{
+			// Captured from a real Claude Code session in a repo with a
+			// .claude/settings.json SessionStart hook (gt-38x).
+			name: "real claude dialog with hooks, no preselected",
+			content: ` Accessing workspace:
+
+ /tmp/trustprobe
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ ⚠ This folder configures hooks that can run commands without asking, declared in .claude/settings.json
+
+ Trusting this folder loads .claude/settings.json (runs commands).
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel`,
+			want: trustActionDown,
+		},
+		{
+			name: "real claude dialog with hooks, after Down",
+			content: ` Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Trusting this folder loads .claude/settings.json (runs commands).
+ Security guide
+
+   No, exit
+ ❯ Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel`,
+			want: trustActionEnter,
+		},
+		{
+			name: "claude yes first, yes selected",
+			content: `Quick safety check: Is this a project you created or one you trust?
+
+ ❯ 1. Yes, I trust this folder
+   2. No, exit
+
+ Enter to confirm · Esc to cancel`,
+			want: trustActionEnter,
+		},
+		{
+			name: "claude no first, no selected (gt-38x)",
+			content: `Quick safety check: Is this a project you created or one you trust?
+
+ ❯ 1. No, exit
+   2. Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel`,
+			want: trustActionDown,
+		},
+		{
+			name: "claude no first, yes selected after Down",
+			content: `Quick safety check: Is this a project you created or one you trust?
+
+   1. No, exit
+ ❯ 2. Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel`,
+			want: trustActionEnter,
+		},
+		{
+			name: "claude yes first, no selected",
+			content: `Quick safety check
+   1. Yes, I trust this folder
+ ❯ 2. No, exit`,
+			want: trustActionUp,
+		},
+		{
+			name: "unnumbered options in a box",
+			content: `╭──────────────────────────────╮
+│ Quick safety check           │
+│ ❯ No, exit                   │
+│   Yes, I trust this folder   │
+╰──────────────────────────────╯`,
+			want: trustActionDown,
+		},
+		{
+			name:    "claude header only (partial render)",
+			content: "Quick safety check: Is this a project you created or one you trust?",
+			want:    trustActionWait,
+		},
+		{
+			name: "claude options without visible cursor",
+			content: `Quick safety check
+   1. No, exit
+   2. Yes, I trust this folder`,
+			want: trustActionWait,
+		},
+		{
+			name: "codex banner is not a cursor",
+			content: `> You are in /tmp/demo
+
+  Do you trust the contents of this directory?
+
+› 1. Yes, continue
+  2. No, quit`,
+			want: trustActionEnter,
+		},
+		{
+			name: "codex no selected",
+			content: `> You are in /tmp/demo
+  Do you trust the contents of this directory?
+  1. Yes, continue
+› 2. No, quit`,
+			want: trustActionUp,
+		},
+		{
+			name:    "codex header only keeps legacy Enter",
+			content: "> You are in /tmp/demo\nDo you trust the contents of this directory?",
+			want:    trustActionEnter,
+		},
+		{
+			name: "stale options above the current dialog are ignored",
+			content: `Quick safety check
+ ❯ 1. Yes, I trust this folder
+   2. No, exit
+Quick safety check
+ ❯ 1. No, exit
+   2. Yes, I trust this folder`,
+			want: trustActionDown,
+		},
+		{
+			name: "stale dialog before a live prompt",
+			content: `Quick safety check
+ ❯ 1. No, exit
+   2. Yes, I trust this folder
+user@host:~$`,
+			want: trustActionNone,
+		},
+		{
+			name:    "no dialog",
+			content: "Welcome to Claude Code\n>",
+			want:    trustActionNone,
+		},
+		{
+			name:    "bypass dialog is not a trust dialog",
+			content: "Bypass Permissions mode\n❯ 1. No, exit\n  2. Yes, I accept",
+			want:    trustActionNone,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, reason := decideTrustDialogAction(tt.content)
+			if got != tt.want {
+				t.Errorf("decideTrustDialogAction() = %v (reason %q), want %v", got, reason, tt.want)
+			}
+		})
+	}
+}
+
 func TestContainsBlockingStartupDialog(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -318,7 +502,7 @@ func TestStartupDialogDismissKeys(t *testing.T) {
 			name:     "trust dialog",
 			content:  "Quick safety check\nDo you trust this folder?\n> 1. Yes, I trust this folder\n  2. No, exit",
 			wantName: "workspace trust prompt",
-			wantKeys: []string{"Enter"},
+			wantKeys: nil, // navigated with verification, not a fixed sequence (gt-38x)
 		},
 		{
 			name:     "bypass permissions dialog",
@@ -476,4 +660,31 @@ func waitForPaneText(t *testing.T, tm *Tmux, session, want string) {
 
 func shellQuoteForTest(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// TestDismissVisibleStartupDialog_RefusesUnverifiedTrustDialog verifies that a
+// stalled session showing a trust dialog with "No, exit" selected is not sent
+// a blind Enter (gt-38x): the call errors so the witness escalates instead.
+func TestDismissVisibleStartupDialog_RefusesUnverifiedTrustDialog(t *testing.T) {
+	tm := newTestTmux(t)
+	sessionName := "gt-test-blind-trust-no-" + t.Name()
+
+	_ = tm.KillSession(sessionName)
+	if err := tm.NewSession(sessionName, ""); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer func() { _ = tm.KillSession(sessionName) }()
+
+	if err := tm.SendKeys(sessionName, `printf 'Quick safety check\n\xe2\x9d\xaf 1. No, exit\n  2. Yes, I trust this folder\n'; sleep 30`); err != nil {
+		t.Fatalf("SendKeys: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	dialog, err := tm.DismissVisibleStartupDialog(sessionName)
+	if err == nil {
+		t.Fatal("expected error when trust dialog selection cannot be verified")
+	}
+	if dialog != "workspace trust prompt" {
+		t.Errorf("dialog = %q, want %q", dialog, "workspace trust prompt")
+	}
 }
