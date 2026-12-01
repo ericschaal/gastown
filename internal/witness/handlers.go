@@ -2327,23 +2327,25 @@ func DetectStalledPolecats(workDir, rigName string) *DetectStalledPolecatsResult
 
 		// Quiet for a while: dismiss a startup dialog only if one is visible.
 		dialog, err := t.DismissVisibleStartupDialog(sessionName)
-		if err != nil {
-			result.Stalled = append(result.Stalled, StalledResult{
-				PolecatName: polecatName,
-				StallType:   "startup-stall",
-				Action:      "escalated",
-				Error:       fmt.Errorf("dismissing startup dialog: %w", err),
-			})
+		if dialog == "" {
+			// No startup dialog seen (or the pane could not be read): not a
+			// startup stall.
+			if err != nil {
+				result.Errors = append(result.Errors,
+					fmt.Errorf("checking %s for a startup dialog: %w", sessionName, err))
+			}
 			continue
 		}
-		if dialog == "" {
-			continue // No startup dialog showing — not a startup stall
-		}
-		result.Stalled = append(result.Stalled, StalledResult{
+		stalled := StalledResult{
 			PolecatName: polecatName,
 			StallType:   "startup-stall",
-			Action:      "auto-dismissed " + dialog,
-		})
+			Action:      "auto-dismissed",
+		}
+		if err != nil {
+			stalled.Action = "escalated"
+			stalled.Error = fmt.Errorf("dismissing %s: %w", dialog, err)
+		}
+		result.Stalled = append(result.Stalled, stalled)
 	}
 
 	return result

@@ -446,9 +446,9 @@ func TestGetWindowActivity_TracksOutputNotKeyInput(t *testing.T) {
 	if age := now.Sub(windowActivity); age > 2500*time.Millisecond {
 		t.Errorf("window activity age = %v, want fresh for a pane writing output every second", age)
 	}
-	if age := now.Sub(sessionActivity); age < 3*time.Second {
-		t.Errorf("session activity age = %v; expected it to stay at creation without client input", age)
-	}
+	// Informational only: stall detection no longer depends on session_activity.
+	t.Logf("session_activity age = %v, window_activity age = %v",
+		now.Sub(sessionActivity), now.Sub(windowActivity))
 }
 
 func TestGetWindowActivity_InvalidSession(t *testing.T) {

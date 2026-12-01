@@ -2187,7 +2187,8 @@ func (t *Tmux) AcceptBypassPermissionsWarning(session string) error {
 //   - Bypass permissions warning: Down, then Enter ("Yes, I accept")
 //
 // It returns the name of the dismissed dialog, or "" when no known dialog is
-// showing, in which case no keys are sent. Never send keys blindly: in a
+// showing, in which case no keys are sent. If sending a key fails, the error
+// comes back with the dialog's name; a failed pane capture returns "". Never send keys blindly: in a
 // working Claude session, Down opens the background-task dialog and Enter can
 // submit queued composer text (gt-19c).
 func (t *Tmux) DismissVisibleStartupDialog(session string) (string, error) {
@@ -2210,7 +2211,7 @@ func (t *Tmux) DismissVisibleStartupDialog(session string) (string, error) {
 			time.Sleep(200 * time.Millisecond)
 		}
 		if _, err := t.run("send-keys", "-t", target, key); err != nil {
-			return "", fmt.Errorf("sending %s for %s: %w", key, name, err)
+			return name, fmt.Errorf("sending %s for %s: %w", key, name, err)
 		}
 	}
 	return name, nil

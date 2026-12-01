@@ -16,8 +16,9 @@ var logUsagePath = filepath.Join(gtDataDir(), "cmd-usage.jsonl")
 // noLogCommands are top-level commands excluded from telemetry.
 // These fire per-tool-use and would dominate the log.
 var noLogCommands = map[string]bool{
-	"tap":    true,
-	"signal": true,
+	"tap":       true,
+	"signal":    true,
+	"heartbeat": true, // gt heartbeat --refresh runs after every polecat tool call
 }
 
 // logCommandUsage appends one JSONL line to the cmd-usage.jsonl log.
