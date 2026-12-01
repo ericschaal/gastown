@@ -18,7 +18,8 @@ import (
 // Update this when Gas Town requires new beads features.
 const MinBeadsVersion = "0.57.0"
 
-// BeadsInstallPath is the go install path for beads.
+// BeadsInstallPath is the unpinned go install path for beads. Prefer
+// RecommendedBeadsInstallPath, which pins bd to the beads version gt embeds.
 const BeadsInstallPath = "github.com/steveyegge/beads/cmd/bd@latest"
 
 // BeadsStatus represents the state of the beads installation.
@@ -78,13 +79,13 @@ func EnsureBeads(autoInstall bool) error {
 
 	case BeadsNotFound:
 		if !autoInstall {
-			return fmt.Errorf("beads (bd) not found in PATH\n\nInstall with: go install %s", BeadsInstallPath)
+			return fmt.Errorf("beads (bd) not found in PATH\n\nInstall with: go install %s", RecommendedBeadsInstallPath())
 		}
 		return installBeads()
 
 	case BeadsTooOld:
 		return fmt.Errorf("beads version %s is too old (minimum: %s)\n\nUpgrade with: go install %s",
-			version, MinBeadsVersion, BeadsInstallPath)
+			version, MinBeadsVersion, RecommendedBeadsInstallPath())
 
 	case BeadsUnknown:
 		// Found bd but couldn't determine version - proceed with warning
@@ -94,13 +95,14 @@ func EnsureBeads(autoInstall bool) error {
 	return nil
 }
 
-// installBeads runs go install to install the latest beads.
+// installBeads runs go install to install bd matching the embedded beads
+// version (or the latest beads when that version is unknown).
 // GOBIN is set to ~/.local/bin so the binary lands in the canonical
 // location rather than the default $GOPATH/bin (~/go/bin/).
 func installBeads() error {
 	fmt.Printf("   beads (bd) not found. Installing...\n")
 
-	cmd := exec.Command("go", "install", BeadsInstallPath)
+	cmd := exec.Command("go", "install", RecommendedBeadsInstallPath())
 	util.SetDetachedProcessGroup(cmd)
 	cmd.Env = appendGOBIN(cmd.Environ())
 	output, err := cmd.CombinedOutput()

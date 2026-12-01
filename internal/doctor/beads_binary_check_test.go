@@ -18,7 +18,7 @@ func TestBeadsBinaryCheck_Metadata(t *testing.T) {
 	if check.Name() != "beads-binary" {
 		t.Errorf("Name() = %q, want %q", check.Name(), "beads-binary")
 	}
-	if check.Description() != "Check that beads (bd) is installed and meets minimum version" {
+	if check.Description() != "Check that beads (bd) is installed and matches gt's beads version" {
 		t.Errorf("Description() = %q", check.Description())
 	}
 	if check.Category() != CategoryInfrastructure {
@@ -47,8 +47,12 @@ func TestBeadsBinaryCheck_BdInstalled(t *testing.T) {
 			t.Errorf("expected version string in message, got %q", result.Message)
 		}
 	case StatusError:
-		if !strings.Contains(result.Message, "too old") {
-			t.Errorf("expected 'too old' in error message, got %q", result.Message)
+		if !strings.Contains(result.Message, "too old") && !strings.Contains(result.Message, "version skew") {
+			t.Errorf("expected 'too old' or 'version skew' in error message, got %q", result.Message)
+		}
+	case StatusWarning:
+		if !strings.Contains(result.Message, "version skew") {
+			t.Errorf("expected 'version skew' in warning message, got %q", result.Message)
 		}
 	default:
 		t.Errorf("unexpected status %v when bd is installed: %s", result.Status, result.Message)
@@ -82,6 +86,7 @@ func TestBeadsBinaryCheck_HermeticSuccess(t *testing.T) {
 	t.Setenv("PATH", fakeDir)
 
 	check := NewBeadsBinaryCheck()
+	check.embeddedVersion = func() string { return deps.MinBeadsVersion }
 	ctx := &CheckContext{TownRoot: t.TempDir()}
 
 	result := check.Run(ctx)
@@ -164,5 +169,74 @@ func TestBeadsBinaryCheck_BdVersionUnparseable(t *testing.T) {
 	result := check.Run(ctx)
 	if result.Status != StatusWarning {
 		t.Errorf("expected StatusWarning when bd version unparseable, got %v: %s", result.Status, result.Message)
+	}
+}
+
+// runSkewCheck runs the check against a fake bd reporting bdVersion while gt
+// claims to embed embeddedVersion. Returns nil if the fake bd timed out.
+func runSkewCheck(t *testing.T, bdVersion, embeddedVersion string) *CheckResult {
+	t.Helper()
+	fakeDir := t.TempDir()
+	writeFakeBd(t, fakeDir,
+		fmt.Sprintf("#!/bin/sh\necho 'bd version %s (dev)'\n", bdVersion),
+		fmt.Sprintf("@echo off\r\necho bd version %s (dev)\r\n", bdVersion),
+	)
+	t.Setenv("PATH", fakeDir)
+
+	check := NewBeadsBinaryCheck()
+	check.embeddedVersion = func() string { return embeddedVersion }
+	result := check.Run(&CheckContext{TownRoot: t.TempDir()})
+	if result.Status == StatusWarning && strings.Contains(result.Message, "could not be determined") {
+		t.Skip("fake bd timed out under load")
+	}
+	return result
+}
+
+func TestBeadsBinaryCheck_BdNewerThanEmbedded(t *testing.T) {
+	result := runSkewCheck(t, "1.3.4", "1.0.5")
+	if result.Status != StatusError {
+		t.Fatalf("expected StatusError for newer bd, got %v: %s", result.Status, result.Message)
+	}
+	for _, want := range []string{"1.3.4", "1.0.5", "newer"} {
+		if !strings.Contains(result.Message, want) {
+			t.Errorf("message %q missing %q", result.Message, want)
+		}
+	}
+	if want := "github.com/steveyegge/beads/cmd/bd@v1.0.5"; !strings.Contains(result.FixHint, want) {
+		t.Errorf("fix hint %q should pin bd to embedded version (%s)", result.FixHint, want)
+	}
+	details := strings.Join(result.Details, "\n")
+	if !strings.Contains(details, "bd on PATH:") {
+		t.Errorf("details should name which bd is on PATH, got %q", details)
+	}
+}
+
+func TestBeadsBinaryCheck_BdOlderThanEmbedded(t *testing.T) {
+	result := runSkewCheck(t, "1.0.5", "1.1.0")
+	if result.Status != StatusWarning {
+		t.Fatalf("expected StatusWarning for older bd, got %v: %s", result.Status, result.Message)
+	}
+	if !strings.Contains(result.Message, "older") {
+		t.Errorf("expected 'older' in message, got %q", result.Message)
+	}
+	if !strings.Contains(result.FixHint, "@v1.1.0") {
+		t.Errorf("fix hint should pin bd to v1.1.0, got %q", result.FixHint)
+	}
+}
+
+func TestBeadsBinaryCheck_PatchDifferenceIsOK(t *testing.T) {
+	result := runSkewCheck(t, "1.0.7", "1.0.5")
+	if result.Status != StatusOK {
+		t.Fatalf("expected StatusOK for patch-level difference, got %v: %s", result.Status, result.Message)
+	}
+	if !strings.Contains(result.Message, "1.0.5") {
+		t.Errorf("OK message should mention embedded version, got %q", result.Message)
+	}
+}
+
+func TestBeadsBinaryCheck_EmbeddedUnknownSkipsSkew(t *testing.T) {
+	result := runSkewCheck(t, "1.3.4", "")
+	if result.Status != StatusOK {
+		t.Fatalf("expected StatusOK when embedded version is unknown, got %v: %s", result.Status, result.Message)
 	}
 }
