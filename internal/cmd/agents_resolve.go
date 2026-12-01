@@ -80,8 +80,9 @@ func runAgentsResolve(cmd *cobra.Command, _ []string) error {
 	}
 	// The cwd-local DB is optional: from the town root, or anywhere the town
 	// DB is reachable, the town candidates alone are enough.
+	inTown := beads.FindTownRoot(cwd) != ""
 	currentBeadsDir, cwdErr := resolveCwdLocalBeadsDir()
-	if cwdErr != nil && beads.FindTownRoot(cwd) == "" {
+	if cwdErr != nil && !inTown {
 		return cwdErr
 	}
 
@@ -115,7 +116,7 @@ func runAgentsResolve(cmd *cobra.Command, _ []string) error {
 		}
 		return fmt.Errorf("%s", message)
 	}
-	if !agentBeadSourceIsTown(match.Source) && !agentsResolveQuiet && !agentsResolveJSON {
+	if inTown && !agentBeadSourceIsTown(match.Source) && !agentsResolveQuiet && !agentsResolveJSON {
 		fmt.Fprintf(cmd.ErrOrStderr(), "warning: agent bead %s was found only in %s (%s); agent beads belong in the town database, and gt agents state / await --agent-bead will not see it\n",
 			match.ID, match.Source, match.BeadsDir)
 	}
