@@ -96,6 +96,20 @@ func TouchSessionHeartbeatWithState(townRoot, sessionName string, state Heartbea
 	_ = os.WriteFile(heartbeatFile(townRoot, sessionName), data, 0644)
 }
 
+// RefreshSessionHeartbeat updates the heartbeat timestamp and keeps the
+// agent-reported state, context and bead, so a periodic refresh (e.g. the
+// polecat PostToolUse hook) never overwrites "exiting" or "stuck". A missing
+// or v1 heartbeat becomes a v2 "working" heartbeat. Best-effort like
+// TouchSessionHeartbeat.
+func RefreshSessionHeartbeat(townRoot, sessionName string) {
+	hb := ReadSessionHeartbeat(townRoot, sessionName)
+	if hb == nil || !hb.IsV2() {
+		TouchSessionHeartbeat(townRoot, sessionName)
+		return
+	}
+	TouchSessionHeartbeatWithState(townRoot, sessionName, hb.State, hb.Context, hb.Bead)
+}
+
 // ReadSessionHeartbeat reads the heartbeat for a polecat session.
 // Returns nil if the file doesn't exist or can't be read.
 func ReadSessionHeartbeat(townRoot, sessionName string) *SessionHeartbeat {

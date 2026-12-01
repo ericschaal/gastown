@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -306,41 +307,173 @@ Bypass Permissions mode
 	}
 }
 
-// TestDismissStartupDialogsBlind_SendsKeys verifies that the blind dismiss
-// sends keys without error on a valid session (no screen-scraping).
-func TestDismissStartupDialogsBlind_SendsKeys(t *testing.T) {
-	tm := newTestTmux(t)
-	sessionName := "gt-test-blind-dismiss-" + t.Name()
-
-	_ = tm.KillSession(sessionName)
-	if err := tm.NewSession(sessionName, ""); err != nil {
-		t.Fatalf("NewSession: %v", err)
+func TestStartupDialogDismissKeys(t *testing.T) {
+	tests := []struct {
+		name     string
+		content  string
+		wantName string
+		wantKeys []string
+	}{
+		{
+			name:     "trust dialog",
+			content:  "Quick safety check\nDo you trust this folder?\n> 1. Yes, I trust this folder\n  2. No, exit",
+			wantName: "workspace trust prompt",
+			wantKeys: []string{"Enter"},
+		},
+		{
+			name:     "bypass permissions dialog",
+			content:  "WARNING: Claude Code running in Bypass Permissions mode\n  1. No, exit\n  2. Yes, I accept",
+			wantName: "bypass permissions prompt",
+			wantKeys: []string{"Down", "Enter"},
+		},
+		{
+			name:    "working agent output",
+			content: "⏺ Bash(go build ./...)\n  ⎿  Running…\n✻ Compiling… (2m 10s · esc to interrupt)",
+		},
+		{
+			name:    "dialog text in scrollback with prompt after it",
+			content: "grep output: Bypass Permissions mode\n────────\n> \n────────",
+		},
+		{
+			name:    "codex update prompt needs a human",
+			content: "Update available!\n> Update now\n  Skip until next version",
+		},
 	}
-	defer func() { _ = tm.KillSession(sessionName) }()
-
-	// Should complete quickly — no polling, no CapturePane
-	start := time.Now()
-	err := tm.DismissStartupDialogsBlind(sessionName)
-	elapsed := time.Since(start)
-
-	if err != nil {
-		t.Fatalf("DismissStartupDialogsBlind: %v", err)
-	}
-
-	// Should take ~700ms (500ms + 200ms sleeps) — not the 8s+ dialog poll timeout
-	if elapsed > 3*time.Second {
-		t.Errorf("took %v, expected ~700ms (no polling)", elapsed)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotName, gotKeys := startupDialogDismissKeys(tt.content)
+			if gotName != tt.wantName {
+				t.Errorf("name = %q, want %q", gotName, tt.wantName)
+			}
+			if strings.Join(gotKeys, ",") != strings.Join(tt.wantKeys, ",") {
+				t.Errorf("keys = %v, want %v", gotKeys, tt.wantKeys)
+			}
+		})
 	}
 }
 
-// TestDismissStartupDialogsBlind_InvalidSession verifies error handling
-// when the session doesn't exist.
-func TestDismissStartupDialogsBlind_InvalidSession(t *testing.T) {
+// TestDismissVisibleStartupDialog_DismissesBypassPrompt verifies that a real
+// pane showing the bypass permissions dialog receives Down+Enter.
+func TestDismissVisibleStartupDialog_DismissesBypassPrompt(t *testing.T) {
+	tm := newTestTmux(t)
+	sessionName := "gt-test-visible-dismiss-" + t.Name()
+
+	_ = tm.KillSession(sessionName)
+	// The fake dialog blocks on read until a line arrives, like the real prompt.
+	script := `printf 'WARNING: Claude Code running in Bypass Permissions mode\n  1. No, exit\n  2. Yes, I accept\n'; read answer; echo DIALOG-DISMISSED; sleep 30`
+	if err := tm.NewSessionWithCommand(sessionName, "", "sh -c "+shellQuoteForTest(script)); err != nil {
+		t.Fatalf("NewSessionWithCommand: %v", err)
+	}
+	defer func() { _ = tm.KillSession(sessionName) }()
+	waitForPaneText(t, tm, sessionName, "Yes, I accept")
+
+	dialog, err := tm.DismissVisibleStartupDialog(sessionName)
+	if err != nil {
+		t.Fatalf("DismissVisibleStartupDialog: %v", err)
+	}
+	if dialog != "bypass permissions prompt" {
+		t.Fatalf("dialog = %q, want bypass permissions prompt", dialog)
+	}
+	waitForPaneText(t, tm, sessionName, "DIALOG-DISMISSED")
+}
+
+// TestDismissVisibleStartupDialog_LeavesWorkingPaneAlone verifies that no keys
+// reach a pane that is not showing a startup dialog (gt-19c).
+func TestDismissVisibleStartupDialog_LeavesWorkingPaneAlone(t *testing.T) {
+	tm := newTestTmux(t)
+	sessionName := "gt-test-visible-nodlg-" + t.Name()
+
+	_ = tm.KillSession(sessionName)
+	// Any key followed by Enter would end the read and print KEYS-RECEIVED.
+	script := `echo 'Compiling... (esc to interrupt)'; read answer; echo KEYS-RECEIVED; sleep 30`
+	if err := tm.NewSessionWithCommand(sessionName, "", "sh -c "+shellQuoteForTest(script)); err != nil {
+		t.Fatalf("NewSessionWithCommand: %v", err)
+	}
+	defer func() { _ = tm.KillSession(sessionName) }()
+	waitForPaneText(t, tm, sessionName, "Compiling")
+
+	dialog, err := tm.DismissVisibleStartupDialog(sessionName)
+	if err != nil {
+		t.Fatalf("DismissVisibleStartupDialog: %v", err)
+	}
+	if dialog != "" {
+		t.Fatalf("dialog = %q, want none", dialog)
+	}
+	time.Sleep(500 * time.Millisecond)
+	content, err := tm.CapturePane(sessionName, 30)
+	if err != nil {
+		t.Fatalf("CapturePane: %v", err)
+	}
+	if strings.Contains(content, "KEYS-RECEIVED") {
+		t.Fatalf("keys were sent to a pane without a startup dialog:\n%s", content)
+	}
+}
+
+func TestDismissVisibleStartupDialog_InvalidSession(t *testing.T) {
 	tm := newTestTmux(t)
 
-	err := tm.DismissStartupDialogsBlind("gt-nonexistent-session-blind-xyz")
-	// Should return an error since the session doesn't exist
-	if err == nil {
+	if _, err := tm.DismissVisibleStartupDialog("gt-nonexistent-session-visible-xyz"); err == nil {
 		t.Error("expected error for nonexistent session, got nil")
 	}
+}
+
+// TestGetWindowActivity_TracksOutputNotKeyInput shows why stall detection
+// must not use session_activity: a pane that keeps writing output has a fresh
+// window_activity while session_activity stays at session creation (gt-19c).
+func TestGetWindowActivity_TracksOutputNotKeyInput(t *testing.T) {
+	tm := newTestTmux(t)
+	sessionName := "gt-test-window-activity-" + t.Name()
+
+	_ = tm.KillSession(sessionName)
+	script := `while :; do echo working; sleep 1; done`
+	if err := tm.NewSessionWithCommand(sessionName, "", "sh -c "+shellQuoteForTest(script)); err != nil {
+		t.Fatalf("NewSessionWithCommand: %v", err)
+	}
+	defer func() { _ = tm.KillSession(sessionName) }()
+
+	time.Sleep(4 * time.Second)
+	now := time.Now()
+
+	sessionActivity, err := tm.GetSessionActivity(sessionName)
+	if err != nil {
+		t.Fatalf("GetSessionActivity: %v", err)
+	}
+	windowActivity, err := tm.GetWindowActivity(sessionName)
+	if err != nil {
+		t.Fatalf("GetWindowActivity: %v", err)
+	}
+
+	if age := now.Sub(windowActivity); age > 2500*time.Millisecond {
+		t.Errorf("window activity age = %v, want fresh for a pane writing output every second", age)
+	}
+	if age := now.Sub(sessionActivity); age < 3*time.Second {
+		t.Errorf("session activity age = %v; expected it to stay at creation without client input", age)
+	}
+}
+
+func TestGetWindowActivity_InvalidSession(t *testing.T) {
+	tm := newTestTmux(t)
+
+	if _, err := tm.GetWindowActivity("gt-nonexistent-session-activity-xyz"); err == nil {
+		t.Error("expected error for nonexistent session, got nil")
+	}
+}
+
+func waitForPaneText(t *testing.T, tm *Tmux, session, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var content string
+	for time.Now().Before(deadline) {
+		var err error
+		content, err = tm.CapturePane(session, 30)
+		if err == nil && strings.Contains(content, want) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("pane never showed %q:\n%s", want, content)
+}
+
+func shellQuoteForTest(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

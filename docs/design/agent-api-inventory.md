@@ -526,7 +526,8 @@ returns allow/deny with reason
   - Copilot: `--yolo`
 - `internal/tmux/tmux.go` — `AcceptBypassPermissionsWarning()` (line ~1509):
   polls for "Bypass Permissions mode" dialog, sends Down+Enter;
-  `DismissStartupDialogsBlind()` (line ~1558): blind key sequence fallback
+  `DismissVisibleStartupDialog()`: witness stall remediation; sends keys only
+  for a trust or bypass dialog visible in the agent pane (never blind keys)
 
 **Flow**: GT→Agent (at startup). Always-on, no per-role granularity.
 

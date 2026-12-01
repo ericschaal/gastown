@@ -359,3 +359,62 @@ func TestReadSessionHeartbeat_V2AllStates(t *testing.T) {
 		})
 	}
 }
+
+// gt-19c: the PostToolUse refresh must keep the agent-reported state, or a
+// tool call after gt done would turn "exiting" back into "working".
+func TestRefreshSessionHeartbeat_KeepsState(t *testing.T) {
+	townRoot := t.TempDir()
+	const session = "gt-test-refresh"
+
+	TouchSessionHeartbeatWithState(townRoot, session, HeartbeatExiting, "gt done", "gt-abc")
+	writeHeartbeatTimestamp(t, townRoot, session, time.Now().Add(-10*time.Minute))
+
+	RefreshSessionHeartbeat(townRoot, session)
+
+	hb := ReadSessionHeartbeat(townRoot, session)
+	if hb == nil {
+		t.Fatal("expected heartbeat after refresh")
+	}
+	if time.Since(hb.Timestamp) > 5*time.Second {
+		t.Errorf("timestamp not refreshed: %v", hb.Timestamp)
+	}
+	if hb.State != HeartbeatExiting || hb.Context != "gt done" || hb.Bead != "gt-abc" {
+		t.Errorf("refresh changed reported fields: %+v", hb)
+	}
+}
+
+func TestRefreshSessionHeartbeat_CreatesWorkingWhenMissingOrV1(t *testing.T) {
+	townRoot := t.TempDir()
+
+	RefreshSessionHeartbeat(townRoot, "gt-test-missing")
+	if hb := ReadSessionHeartbeat(townRoot, "gt-test-missing"); hb == nil || hb.State != HeartbeatWorking {
+		t.Errorf("missing heartbeat: got %+v, want state working", hb)
+	}
+
+	writeHeartbeatTimestamp(t, townRoot, "gt-test-v1", time.Now().Add(-10*time.Minute))
+	RefreshSessionHeartbeat(townRoot, "gt-test-v1")
+	hb := ReadSessionHeartbeat(townRoot, "gt-test-v1")
+	if hb == nil || hb.State != HeartbeatWorking || time.Since(hb.Timestamp) > 5*time.Second {
+		t.Errorf("v1 heartbeat: got %+v, want fresh working v2", hb)
+	}
+}
+
+// writeHeartbeatTimestamp sets the heartbeat timestamp, keeping any other fields.
+func writeHeartbeatTimestamp(t *testing.T, townRoot, session string, ts time.Time) {
+	t.Helper()
+	hb := ReadSessionHeartbeat(townRoot, session)
+	if hb == nil {
+		hb = &SessionHeartbeat{}
+	}
+	hb.Timestamp = ts
+	data, err := json.Marshal(hb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(heartbeatsDir(townRoot), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(heartbeatFile(townRoot, session), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -330,7 +330,23 @@ func DefaultOverrides() map[string]*HooksConfig {
 		// forget to call gt done before the session ends. The polecat-stop-check
 		// command is idempotent — it checks heartbeat state and branch commits
 		// before deciding whether to run gt done.
+		//
+		// Polecats also refresh their heartbeat after every tool call (gt-19c).
+		// Without it a polecat that runs no gt command for a few minutes looks
+		// stale to the witness. --refresh keeps the reported state, prints
+		// nothing and always exits 0.
 		"polecats": {
+			PostToolUse: []HookEntry{
+				{
+					Matcher: "",
+					Hooks: []Hook{
+						{
+							Type:    "command",
+							Command: gtCommand("gt heartbeat --refresh"),
+						},
+					},
+				},
+			},
 			Stop: []HookEntry{
 				{
 					Matcher: "",

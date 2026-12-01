@@ -2239,15 +2239,16 @@ type DetectStalledPolecatsResult struct {
 // Unlike zombie detection which looks for dead sessions/agents, this targets
 // alive-but-stuck agents that will never make progress without intervention.
 //
-// Detection uses structured tmux signals (session creation time + last activity)
-// rather than screen-scraping pane content. A session is considered stalled when:
-//   - It is older than StartupStallThreshold (90s)
-//   - Its last tmux activity is older than StartupActivityGrace (60s)
+// A session is a startup-stall candidate (see isStartupStallCandidate) when its
+// v2 heartbeat is not fresh, it is older than StartupStallThreshold, and its
+// agent window has written no output for StartupActivityGrace. Output activity
+// comes from tmux #{window_activity}; #{session_activity} only changes on
+// attached-client key input, so it looks stale on every working agent (gt-19c).
 //
-// When a startup stall is detected, DismissStartupDialogsBlind is called to
-// send blind key sequences that dismiss known blocking dialogs (workspace trust,
-// bypass permissions) without screen-scraping pane content. This avoids coupling
-// to third-party TUI strings that can change with any Claude Code update.
+// A candidate is only touched if its pane visibly shows a known startup dialog
+// (workspace trust or bypass permissions); then just the keys for that dialog
+// are sent. Quiet sessions without a dialog are left alone: blind keys sent
+// into a working Claude session open dialogs or submit queued input.
 func DetectStalledPolecats(workDir, rigName string) *DetectStalledPolecatsResult {
 	result := &DetectStalledPolecatsResult{}
 
@@ -2296,56 +2297,77 @@ func DetectStalledPolecats(workDir, rigName string) *DetectStalledPolecatsResult
 			continue // Dead agent — zombie detection handles this
 		}
 
-		// Heartbeat v2 check (gt-3vr5): if the agent has a fresh heartbeat,
-		// it's alive and making progress — skip stall detection entirely.
-		// This replaces tmux activity scraping for v2 agents.
-		if hb := polecat.ReadSessionHeartbeat(townRoot, sessionName); hb != nil && hb.IsV2() {
-			if time.Since(hb.Timestamp) < polecat.SessionHeartbeatStaleThreshold {
-				continue // Fresh v2 heartbeat — agent is alive, not stalled
-			}
+		// Fresh v2 heartbeat (gt-3vr5): the agent is alive and making progress.
+		hb := polecat.ReadSessionHeartbeat(townRoot, sessionName)
+		if heartbeatIsFresh(hb, now) {
+			continue
 		}
 
-		// Legacy: Use structured signals to detect startup stalls:
-		// session_created (age) + session_activity (last output).
 		createdUnix, err := t.GetSessionCreatedUnix(sessionName)
 		if err != nil {
 			result.Errors = append(result.Errors,
 				fmt.Errorf("getting session created time for %s: %w", sessionName, err))
 			continue
 		}
-		sessionAge := now.Sub(time.Unix(createdUnix, 0))
-		if sessionAge < stallThreshold {
-			continue // Too young — still in normal startup
-		}
 
-		activity, err := t.GetSessionActivity(sessionName)
+		activityTarget := sessionName
+		if pane, err := t.FindAgentPane(sessionName); err == nil && pane != "" {
+			activityTarget = pane
+		}
+		lastOutput, err := t.GetWindowActivity(activityTarget)
 		if err != nil {
 			result.Errors = append(result.Errors,
-				fmt.Errorf("getting session activity for %s: %w", sessionName, err))
+				fmt.Errorf("getting window activity for %s: %w", sessionName, err))
 			continue
 		}
-		activityAge := now.Sub(activity)
-		if activityAge < activityGrace {
-			continue // Recent activity — agent is making progress
+
+		if !isStartupStallCandidate(hb, now, time.Unix(createdUnix, 0), lastOutput, stallThreshold, activityGrace) {
+			continue
 		}
 
-		// Session is old enough and has no recent activity: startup stall.
-		// Send blind key sequences to dismiss any startup dialogs without
-		// screen-scraping pane content (avoids coupling to third-party TUI strings).
-		stalled := StalledResult{
+		// Quiet for a while: dismiss a startup dialog only if one is visible.
+		dialog, err := t.DismissVisibleStartupDialog(sessionName)
+		if err != nil {
+			result.Stalled = append(result.Stalled, StalledResult{
+				PolecatName: polecatName,
+				StallType:   "startup-stall",
+				Action:      "escalated",
+				Error:       fmt.Errorf("dismissing startup dialog: %w", err),
+			})
+			continue
+		}
+		if dialog == "" {
+			continue // No startup dialog showing — not a startup stall
+		}
+		result.Stalled = append(result.Stalled, StalledResult{
 			PolecatName: polecatName,
 			StallType:   "startup-stall",
-		}
-		if err := t.DismissStartupDialogsBlind(sessionName); err != nil {
-			stalled.Action = "escalated"
-			stalled.Error = fmt.Errorf("blind dismiss failed: %w", err)
-		} else {
-			stalled.Action = "auto-dismissed"
-		}
-		result.Stalled = append(result.Stalled, stalled)
+			Action:      "auto-dismissed " + dialog,
+		})
 	}
 
 	return result
+}
+
+// heartbeatIsFresh reports whether hb is a v2 heartbeat younger than
+// polecat.SessionHeartbeatStaleThreshold.
+func heartbeatIsFresh(hb *polecat.SessionHeartbeat, now time.Time) bool {
+	return hb != nil && hb.IsV2() && now.Sub(hb.Timestamp) < polecat.SessionHeartbeatStaleThreshold
+}
+
+// isStartupStallCandidate reports whether a live polecat session has been
+// quiet long enough that a startup dialog may be blocking it: no fresh v2
+// heartbeat, session older than stallThreshold, and no pane output (tmux
+// window_activity) for activityGrace. It decides only whether to look at the
+// pane; DismissVisibleStartupDialog decides whether any keys are sent.
+func isStartupStallCandidate(hb *polecat.SessionHeartbeat, now, created, lastOutput time.Time, stallThreshold, activityGrace time.Duration) bool {
+	if heartbeatIsFresh(hb, now) {
+		return false
+	}
+	if now.Sub(created) < stallThreshold {
+		return false // Too young — still in normal startup
+	}
+	return now.Sub(lastOutput) >= activityGrace
 }
 
 // CompletionDiscovery represents a polecat completion discovered from agent bead
