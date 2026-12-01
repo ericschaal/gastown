@@ -87,8 +87,8 @@ func TestPickBestAgentBead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pickBestAgentBead returned error: %v", err)
 	}
-	if got == nil || got.ID != "rig-wisp" {
-		t.Fatalf("pickBestAgentBead picked %v, want rig-wisp", got)
+	if got == nil || got.ID != "town-wisp" {
+		t.Fatalf("pickBestAgentBead picked %v, want town-wisp", got)
 	}
 }
 

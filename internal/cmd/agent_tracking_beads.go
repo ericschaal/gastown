@@ -33,11 +33,10 @@ func findCwdBeadsWorkDir() (string, error) {
 	return "", fmt.Errorf("no .beads directory found")
 }
 
-// resolveAgentTrackingBeadsDir resolves the bead database used for agent state.
-// Agent tracking follows the agent's current rig, so cwd-local redirects must
-// win over an inherited town-level BEADS_DIR. The env-first resolver remains a
-// fallback for contexts that do not have a cwd-local .beads directory.
-func resolveAgentTrackingBeadsDir() (string, error) {
+// resolveCwdLocalBeadsDir resolves the beads database implied by the current
+// directory: the nearest cwd-local .beads (following redirects) wins over an
+// inherited BEADS_DIR, which remains a fallback when cwd has no .beads.
+func resolveCwdLocalBeadsDir() (string, error) {
 	workDir, err := findCwdBeadsWorkDir()
 	if err != nil {
 		workDir, err = findLocalBeadsDir()
@@ -51,4 +50,36 @@ func resolveAgentTrackingBeadsDir() (string, error) {
 		return "", fmt.Errorf("not in a beads workspace")
 	}
 	return beadsDir, nil
+}
+
+// resolveTownBeadsDirFromCwd returns the town beads directory for the town
+// containing cwd, or "" when cwd is not inside a Gas Town workspace.
+// It uses beads.FindTownRoot (outermost mayor/town.json), the same resolution
+// as Beads.ForAgentBead, so a rig that carries its own mayor/town.json does
+// not shadow the real town root.
+func resolveTownBeadsDirFromCwd() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	townRoot := beads.FindTownRoot(cwd)
+	if townRoot == "" {
+		return ""
+	}
+	return beads.ResolveBeadsDir(beads.GetTownBeadsPath(townRoot))
+}
+
+// resolveAgentTrackingBeadsDir resolves the beads database that holds agent
+// beads (gt:agent). Agent beads live in the TOWN database regardless of the
+// rig they belong to or the directory a command runs from (see
+// Beads.ForAgentBead and CreateAgentBead), so agent state, await-signal and
+// await-event must read and write there even when run from a rig worktree.
+//
+// Outside a Gas Town workspace there is no town DB, so this falls back to the
+// cwd-local resolver.
+func resolveAgentTrackingBeadsDir() (string, error) {
+	if townBeadsDir := resolveTownBeadsDirFromCwd(); townBeadsDir != "" {
+		return townBeadsDir, nil
+	}
+	return resolveCwdLocalBeadsDir()
 }
