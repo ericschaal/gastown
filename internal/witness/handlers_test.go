@@ -2818,3 +2818,167 @@ func TestHandleZombieRestart_RestartsWhenBranchNotMerged(t *testing.T) {
 		t.Errorf("action = %q, should not archive when work is not merged", z.Action)
 	}
 }
+
+func TestCreateCleanupWisp_ReusesOpenWispForSameBranch(t *testing.T) {
+	t.Parallel()
+	bd, mock := mockBd(
+		func(args []string) (string, error) {
+			switch args[0] {
+			case "list":
+				return `[{"id":"hq-wisp-other","description":"Verify and cleanup polecat nux\nIssue: gt-old\nBranch: polecat/nux/gt-old"},` +
+					`{"id":"hq-wisp-abc","description":"Verify and cleanup polecat nux\nIssue: gt-1\nBranch: polecat/nux/gt-1"}]`, nil
+			case "create":
+				return `{"id":"hq-wisp-new"}`, nil
+			}
+			return "[]", nil
+		},
+		func(args []string) error { return nil },
+	)
+
+	id, err := createCleanupWisp(bd, t.TempDir(), "nux", "gt-1", "polecat/nux/gt-1")
+	if err != nil {
+		t.Fatalf("createCleanupWisp: %v", err)
+	}
+	if id != "hq-wisp-abc" {
+		t.Errorf("wisp ID = %q, want existing hq-wisp-abc", id)
+	}
+	for _, call := range mock.calls {
+		if strings.HasPrefix(call, "create") {
+			t.Errorf("unexpected bd create when a wisp for the branch exists: %s", call)
+		}
+	}
+}
+
+func TestCreateCleanupWisp_CreatesWhenNoWispForBranch(t *testing.T) {
+	t.Parallel()
+	bd, mock := mockBd(
+		func(args []string) (string, error) {
+			switch args[0] {
+			case "list":
+				// A wisp whose branch only shares a prefix must not match.
+				return `[{"id":"hq-wisp-other","description":"Verify and cleanup polecat nux\nBranch: polecat/nux/gt-1-old"}]`, nil
+			case "create":
+				return `{"id":"hq-wisp-new"}`, nil
+			}
+			return "[]", nil
+		},
+		func(args []string) error { return nil },
+	)
+
+	id, err := createCleanupWisp(bd, t.TempDir(), "nux", "gt-1", "polecat/nux/gt-1")
+	if err != nil {
+		t.Fatalf("createCleanupWisp: %v", err)
+	}
+	if id != "hq-wisp-new" {
+		t.Errorf("wisp ID = %q, want newly created hq-wisp-new", id)
+	}
+	created := 0
+	for _, call := range mock.calls {
+		if strings.HasPrefix(call, "create") {
+			created++
+		}
+	}
+	if created != 1 {
+		t.Errorf("bd create calls = %d, want 1; calls:\n%s", created, strings.Join(mock.calls, "\n"))
+	}
+}
+
+// installFakeTmuxRefineryBusy installs a tmux that reports every session as
+// present but fails every other command, so nudgeRefinery returns an error.
+func installFakeTmuxRefineryBusy(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux script is POSIX shell")
+	}
+	binDir := t.TempDir()
+	script := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = has-session ]; then exit 0; fi\ndone\necho 'refinery busy' 1>&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(binDir, "tmux"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// A failed refinery nudge must not block clearing completion metadata, and a
+// repeated scan must reuse the cleanup wisp instead of adding another (gt-cxg).
+func TestDiscoverCompletions_RefineryNudgeFailureStillClearsMetadata(t *testing.T) {
+	installFakeTmuxRefineryBusy(t)
+	prevRecovery := slotOpenRecoveryCheck
+	t.Cleanup(func() { slotOpenRecoveryCheck = prevRecovery })
+	slotOpenRecoveryCheck = func(workDir, rigName, polecatName string) (string, error) {
+		return "", fmt.Errorf("not in test")
+	}
+
+	tmpDir := t.TempDir()
+	rigName := "testrig"
+	if err := os.MkdirAll(filepath.Join(tmpDir, rigName, "polecats", "nux"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, ".gt-root"), []byte(""), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	const branch = "polecat/nux/gt-1"
+	agentDesc := "Agent: testrig/polecats/nux\n\nrole_type: polecat\nrig: testrig\nagent_state: idle\n" +
+		"exit_type: COMPLETED\nbranch: " + branch + "\ncompletion_time: 2026-12-01T14:54:32Z"
+	var wisps []string // open cleanup wisp descriptions, by index
+	bd, mock := mockBd(
+		func(args []string) (string, error) {
+			switch args[0] {
+			case "show":
+				if strings.HasPrefix(args[1], "hq-wisp-") {
+					return `[{"labels":["cleanup","polecat:nux","state:pending"]}]`, nil
+				}
+				b, _ := json.Marshal([]map[string]string{{"title": "nux", "description": agentDesc}})
+				return string(b), nil
+			case "query":
+				return `[{"id":"gt-mr-1","description":"branch: ` + branch + `\ntarget: main"}]`, nil
+			case "list":
+				var items []map[string]string
+				for i, d := range wisps {
+					items = append(items, map[string]string{"id": fmt.Sprintf("hq-wisp-%d", i), "description": d})
+				}
+				b, _ := json.Marshal(items)
+				return string(b), nil
+			case "create":
+				for i, a := range args {
+					if a == "--description" && i+1 < len(args) {
+						wisps = append(wisps, args[i+1])
+					}
+				}
+				return fmt.Sprintf(`{"id":"hq-wisp-%d"}`, len(wisps)-1), nil
+			}
+			return "[]", nil
+		},
+		func(args []string) error { return nil },
+	)
+
+	for scan := 1; scan <= 2; scan++ {
+		result := DiscoverCompletions(bd, tmpDir, rigName, nil)
+		if len(result.Discovered) != 1 {
+			t.Fatalf("scan %d: Discovered = %d, want 1", scan, len(result.Discovered))
+		}
+		d := result.Discovered[0]
+		if d.Error != nil {
+			t.Fatalf("scan %d: discovery.Error = %v, want nil when only the refinery nudge fails", scan, d.Error)
+		}
+		if !strings.Contains(d.Action, "refinery nudge failed") {
+			t.Errorf("scan %d: Action = %q, want it to report the failed nudge", scan, d.Action)
+		}
+		if d.WispCreated != "hq-wisp-0" {
+			t.Errorf("scan %d: WispCreated = %q, want hq-wisp-0", scan, d.WispCreated)
+		}
+	}
+
+	if len(wisps) != 1 {
+		t.Errorf("cleanup wisps created = %d, want 1", len(wisps))
+	}
+	cleared := 0
+	for _, call := range mock.calls {
+		if strings.HasPrefix(call, "update gt-testrig-polecat-nux --description") {
+			cleared++
+		}
+	}
+	if cleared != 2 {
+		t.Errorf("completion metadata clears = %d, want 2 (one per scan); calls:\n%s", cleared, strings.Join(mock.calls, "\n"))
+	}
+}

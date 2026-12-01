@@ -550,7 +550,22 @@ func HandleSwarmStart(bd *BdCli, workDir string, msg *mail.Message) *HandlerResu
 }
 
 // createCleanupWisp creates a wisp to track polecat cleanup.
+//
+// When branch is set, an open cleanup wisp for the same polecat and branch is
+// reused instead of creating another one, so a completion that is processed
+// more than once (e.g. a patrol scan retrying after a partial failure) keeps a
+// single wisp (gt-cxg).
 func createCleanupWisp(bd *BdCli, workDir, polecatName, issueID, branch string) (string, error) {
+	if branch != "" {
+		existing, err := findCleanupWispForBranch(bd, workDir, polecatName, branch)
+		if err != nil {
+			return "", fmt.Errorf("looking for existing cleanup wisp: %w", err)
+		}
+		if existing != "" {
+			return existing, nil
+		}
+	}
+
 	title := fmt.Sprintf("cleanup:%s", polecatName)
 	description := fmt.Sprintf("Verify and cleanup polecat %s", polecatName)
 	if issueID != "" {
@@ -615,6 +630,39 @@ func createSwarmWisp(bd *BdCli, workDir string, payload *SwarmStartPayload) (str
 		return "", fmt.Errorf("bd create --json returned empty ID")
 	}
 	return created.ID, nil
+}
+
+// findCleanupWispForBranch returns the ID of an open cleanup wisp for the
+// polecat whose description records the given branch, or "" if there is none.
+func findCleanupWispForBranch(bd *BdCli, workDir, polecatName, branch string) (string, error) {
+	output, err := bd.Exec(workDir, "list",
+		"--label", fmt.Sprintf("cleanup,polecat:%s", polecatName),
+		"--status", "open",
+		"--json",
+	)
+	if err != nil {
+		return "", err
+	}
+	if output == "" || output == "[]" || output == "null" {
+		return "", nil
+	}
+
+	var items []struct {
+		ID          string `json:"id"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal([]byte(output), &items); err != nil {
+		return "", fmt.Errorf("parsing cleanup wisp list: %w", err)
+	}
+	want := "Branch: " + branch
+	for _, item := range items {
+		for _, line := range strings.Split(item.Description, "\n") {
+			if strings.TrimSpace(line) == want {
+				return item.ID, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // findCleanupWisp finds an existing cleanup wisp for a polecat.
@@ -2553,14 +2601,18 @@ func processDiscoveredCompletion(bd *BdCli, workDir, rigName string, payload *Po
 		}
 
 		// Nudge refinery to check merge queue (no permanent mail needed).
+		// A failed nudge is not a processing failure: the MR is already in the
+		// queue and the refinery finds it on its next patrol. It must not set
+		// discovery.Error, or the completion metadata is never cleared and every
+		// scan processes the same completion again (gt-cxg).
 		townRoot, _ := workspace.Find(workDir)
-		if nudgeErr := nudgeRefinery(townRoot, rigName); nudgeErr != nil {
-			if discovery.Error == nil {
-				discovery.Error = fmt.Errorf("nudging refinery: %w (non-fatal)", nudgeErr)
-			}
-		}
-
 		discovery.Action = fmt.Sprintf("merge-ready-nudged (MR=%s, wisp=%s)", payload.MRID, wispID)
+		if nudgeErr := nudgeRefinery(townRoot, rigName); nudgeErr != nil {
+			fmt.Fprintf(os.Stderr, "witness: nudging refinery for %s/%s failed (MR %s stays queued): %v\n",
+				rigName, payload.PolecatName, payload.MRID, nudgeErr)
+			discovery.Action = fmt.Sprintf("merge-ready-queued (MR=%s, wisp=%s, refinery nudge failed: %v)",
+				payload.MRID, wispID, nudgeErr)
+		}
 
 		// Notify Mayor that a slot is open even with pending MR — polecat is idle. (GH#2727)
 		notifyMayorSlotOpen(workDir, rigName, payload.PolecatName, payload.Exit)
