@@ -1956,6 +1956,7 @@ func (t *Tmux) NudgePane(pane, message string) error {
 // AcceptStartupDialogs dismisses startup dialogs that can block automated
 // sessions. Currently handles (in order):
 //  1. Workspace trust dialog (Claude "Quick safety check", Codex "Do you trust the contents of this directory?")
+//     — selects the "Yes" option explicitly; never presses Enter on "No, exit"
 //  2. Bypass permissions warning ("Bypass Permissions mode") — requires Down+Enter
 //
 // Call this after starting the agent and waiting for it to initialize (WaitForCommand),
@@ -1995,14 +1996,36 @@ func (t *Tmux) CheckStartupBlocked(session string) error {
 
 // AcceptWorkspaceTrustDialog dismisses workspace trust dialogs for supported
 // agents. Claude shows "Quick safety check"; Codex shows
-// "Do you trust the contents of this directory?". In both cases the safe
-// continue option is pre-selected, so Enter accepts the dialog.
+// "Do you trust the contents of this directory?".
+//
+// The affirmative option is NOT always pre-selected: Claude Code preselects
+// "No, exit" for folders with project-level hooks (gt-38x), so a blind Enter
+// would kill the session. This function parses the option list, moves the
+// cursor onto the "Yes" option (verifying by re-capture after every move), and
+// only presses Enter once the cursor is confirmed on it. If the dialog is
+// visible but the selection can't be verified, no Enter is sent and an error
+// is returned.
 //
 // Uses a polling loop instead of a single check to handle the race condition where
 // the agent hasn't rendered the dialog yet when we first check. Exits early if the
 // agent prompt appears (indicating no dialog will be shown).
 func (t *Tmux) AcceptWorkspaceTrustDialog(session string) error {
-	deadline := time.Now().Add(constants.DialogPollTimeout)
+	return t.acceptWorkspaceTrustDialog(session, constants.DialogPollTimeout, true)
+}
+
+// maxTrustDialogMoves bounds the cursor moves sent while navigating the trust
+// dialog, so a pane that never reflects our keypresses can't loop forever.
+const maxTrustDialogMoves = 4
+
+// acceptWorkspaceTrustDialog implements AcceptWorkspaceTrustDialog. When
+// waitForDialog is true (startup path), the absence of a dialog means it may
+// not have rendered yet: keep polling until a prompt appears or the deadline
+// passes. When false, the caller already saw the dialog, so its absence means
+// it was dismissed.
+func (t *Tmux) acceptWorkspaceTrustDialog(session string, timeout time.Duration, waitForDialog bool) error {
+	deadline := time.Now().Add(timeout)
+	moves := 0
+	lastReason := ""
 	for time.Now().Before(deadline) {
 		content, err := t.CapturePane(session, 30)
 		if err != nil {
@@ -2010,31 +2033,176 @@ func (t *Tmux) AcceptWorkspaceTrustDialog(session string) error {
 			continue
 		}
 
-		// Look for characteristic trust dialog text before prompt detection.
-		// Codex trust screens include a leading ">" banner line, so prompt
-		// detection alone would exit too early.
-		if containsWorkspaceTrustDialog(content) {
-			// Dialog found — accept it (option 1 is pre-selected, just press Enter)
+		action, reason := decideTrustDialogAction(content)
+		switch action {
+		case trustActionEnter:
 			if _, err := t.run("send-keys", "-t", session, "Enter"); err != nil {
 				return err
 			}
 			// Wait for dialog to dismiss before proceeding
 			time.Sleep(500 * time.Millisecond)
 			return nil
-		}
-
-		// Early exit: if agent prompt or shell prompt is visible, no trust dialog will appear.
-		// Claude prompt is ">", shell prompts are "$", "%", "#".
-		// Also exit if bypass permissions dialog is next (handled by AcceptBypassPermissionsWarning).
-		if containsPromptIndicator(content) || strings.Contains(content, "Bypass Permissions mode") {
-			return nil
+		case trustActionDown, trustActionUp:
+			if moves >= maxTrustDialogMoves {
+				return fmt.Errorf("workspace trust dialog in %s: cursor did not reach the trust option after %d moves; not pressing Enter", session, moves)
+			}
+			key := "Down"
+			if action == trustActionUp {
+				key = "Up"
+			}
+			if _, err := t.run("send-keys", "-t", session, key); err != nil {
+				return err
+			}
+			moves++
+			time.Sleep(200 * time.Millisecond)
+			continue
+		case trustActionWait:
+			// Dialog visible but not (yet) verifiable — e.g. options still
+			// rendering. Never press Enter here; poll again.
+			lastReason = reason
+		case trustActionNone:
+			if !waitForDialog {
+				return nil
+			}
+			// Early exit: if agent prompt or shell prompt is visible, no trust dialog will appear.
+			// Also exit if bypass permissions dialog is next (handled by AcceptBypassPermissionsWarning).
+			if containsPromptIndicator(content) || strings.Contains(content, "Bypass Permissions mode") {
+				return nil
+			}
 		}
 
 		time.Sleep(constants.DialogPollInterval)
 	}
 
+	if lastReason != "" {
+		return fmt.Errorf("workspace trust dialog in %s: %s; not pressing Enter", session, lastReason)
+	}
 	// Timeout — no dialog detected, safe to proceed
 	return nil
+}
+
+// trustDialogAction is the keypress decideTrustDialogAction recommends.
+type trustDialogAction int
+
+const (
+	trustActionNone  trustDialogAction = iota // no live trust dialog
+	trustActionWait                           // dialog visible, selection not verifiable — send nothing
+	trustActionEnter                          // cursor verified on the affirmative option
+	trustActionDown                           // affirmative option is below the cursor
+	trustActionUp                             // affirmative option is above the cursor
+)
+
+// trustDialogHeaders mark the start of a trust dialog. Options are parsed only
+// from the last header onward so stale text higher in the scrollback is ignored.
+var trustDialogHeaders = []string{
+	"Quick safety check",
+	"Do you trust the files in this folder?",
+	"Do you trust the contents of this directory?",
+}
+
+// menuCursorGlyphs are the selection markers TUIs draw before the focused option.
+var menuCursorGlyphs = []string{"❯", "›", ">", "▸", "▶", "→"}
+
+// trustOption is one parsed Yes/No line of a trust dialog menu.
+type trustOption struct {
+	affirmative bool
+	selected    bool
+}
+
+// parseTrustOption parses a menu line such as "❯ 1. Yes, I trust this folder"
+// or "│   2. No, exit". Returns ok=false for lines that aren't Yes/No options
+// (headers, banners like Codex's "> You are in /tmp", footers).
+func parseTrustOption(line string) (trustOption, bool) {
+	s := strings.TrimSpace(line)
+	s = strings.TrimSpace(strings.TrimLeft(s, "│┃|║"))
+	selected := false
+	for _, g := range menuCursorGlyphs {
+		if strings.HasPrefix(s, g) {
+			selected = true
+			s = strings.TrimSpace(strings.TrimPrefix(s, g))
+			break
+		}
+	}
+	// Strip an optional "1." / "2)" numbering prefix.
+	if i := strings.IndexAny(s, ".)"); i > 0 && i <= 2 {
+		if _, err := strconv.Atoi(s[:i]); err == nil {
+			s = strings.TrimSpace(s[i+1:])
+		}
+	}
+	switch {
+	case strings.HasPrefix(s, "Yes"):
+		return trustOption{affirmative: true, selected: selected}, true
+	case strings.HasPrefix(s, "No"):
+		return trustOption{affirmative: false, selected: selected}, true
+	}
+	return trustOption{}, false
+}
+
+// decideTrustDialogAction inspects pane content and returns which key (if any)
+// is safe to send to accept a workspace trust dialog. Enter is recommended only
+// when the cursor is verified on the affirmative ("Yes") option. The reason
+// string explains a trustActionWait result.
+func decideTrustDialogAction(content string) (trustDialogAction, string) {
+	if !containsWorkspaceTrustDialog(content) || promptAppearsAfterStartupBlocker(content) {
+		return trustActionNone, ""
+	}
+
+	lines := strings.Split(content, "\n")
+	start := 0
+	for i, line := range lines {
+		for _, h := range trustDialogHeaders {
+			if strings.Contains(line, h) {
+				start = i
+				break
+			}
+		}
+	}
+
+	var opts []trustOption
+	for _, line := range lines[start:] {
+		if opt, ok := parseTrustOption(line); ok {
+			opts = append(opts, opt)
+		}
+	}
+
+	if len(opts) == 0 {
+		// Codex's trust prompt preselects "Yes" in every known layout; keep the
+		// legacy Enter for it when its options can't be parsed so Codex sessions
+		// don't regress. Claude's dialog may preselect "No, exit" (gt-38x), so
+		// an unparsed Claude dialog is treated as a partial render.
+		if isCodexTrustDialog(content) {
+			return trustActionEnter, ""
+		}
+		return trustActionWait, "trust dialog options not visible"
+	}
+
+	yes, cursor := -1, -1
+	for i, o := range opts {
+		if o.affirmative && yes < 0 {
+			yes = i
+		}
+		if o.selected && cursor < 0 {
+			cursor = i
+		}
+	}
+	switch {
+	case yes < 0:
+		return trustActionWait, "no affirmative option found in trust dialog"
+	case cursor < 0:
+		return trustActionWait, "cannot determine selected option in trust dialog"
+	case cursor == yes:
+		return trustActionEnter, ""
+	case yes > cursor:
+		return trustActionDown, ""
+	default:
+		return trustActionUp, ""
+	}
+}
+
+func isCodexTrustDialog(content string) bool {
+	return strings.Contains(content, "Do you trust the contents of this directory?") &&
+		!strings.Contains(content, "Quick safety check") &&
+		!strings.Contains(content, "trust this folder")
 }
 
 func containsWorkspaceTrustDialog(content string) bool {
@@ -2183,7 +2351,10 @@ func (t *Tmux) AcceptBypassPermissionsWarning(session string) error {
 
 // DismissVisibleStartupDialog dismisses a startup dialog only if one is
 // visibly blocking the agent pane, and sends only the keys for that dialog:
-//   - Workspace trust dialog: Enter (the safe "trust" option is pre-selected)
+//   - Workspace trust dialog: moves the cursor onto "Yes, I trust" with
+//     re-capture verification, then Enter. The "No, exit" option may be
+//     preselected (gt-38x); if the selection can't be verified, nothing is
+//     sent and an error is returned.
 //   - Bypass permissions warning: Down, then Enter ("Yes, I accept")
 //
 // It returns the name of the dismissed dialog, or "" when no known dialog is
@@ -2205,6 +2376,10 @@ func (t *Tmux) DismissVisibleStartupDialog(session string) (string, error) {
 	name, keys := startupDialogDismissKeys(content)
 	if name == "" {
 		return "", nil
+	}
+	if name == "workspace trust prompt" {
+		// No fixed key sequence is safe for both option orders (gt-38x).
+		return name, t.acceptWorkspaceTrustDialog(target, 3*time.Second, false)
 	}
 	for i, key := range keys {
 		if i > 0 {
@@ -2228,7 +2403,9 @@ func startupDialogDismissKeys(content string) (string, []string) {
 	}
 	switch name {
 	case "workspace trust prompt":
-		return name, []string{"Enter"}
+		// Keys depend on which option is selected; DismissVisibleStartupDialog
+		// navigates with verification instead of sending a fixed sequence.
+		return name, nil
 	case "bypass permissions prompt":
 		return name, []string{"Down", "Enter"}
 	default:

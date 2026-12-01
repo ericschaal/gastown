@@ -320,6 +320,36 @@ tmux -V                    # Should show version
 tmux new-session -d -s test && tmux kill-session -t test  # Quick test
 ```
 
+### Sessions die on spawn: workspace trust dialog
+
+Claude Code shows a "Quick safety check" trust dialog the first time it opens a
+folder it hasn't been told to trust. When the repo has project-level Claude
+hooks (`.claude/settings.json`), the dialog preselects **"No, exit"** instead
+of "Yes, I trust this folder".
+
+`gt` moves the cursor to the "Yes" option and checks it is there before
+pressing Enter. If it can't confirm that, it doesn't press Enter at all, and
+the session stays on the dialog. The daemon log then shows:
+
+```
+interactive startup dialog still visible in <session>: workspace trust prompt
+```
+
+To skip the dialog entirely, pre-trust each rig once per Claude config dir
+(`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` for each account).
+Trust is recorded under `projects["<path>"].hasTrustDialogAccepted`. Two
+paths per rig need it:
+
+- `<town>/<rig>/.repo.git`: polecat and refinery worktrees share this git
+  common dir, and Claude Code appears to key worktree trust on it. This is
+  observed behavior, not a documented contract.
+- `<town>/<rig>/mayor/rig`: a separate clone.
+
+The simplest way is to run `claude` once in a polecat worktree and in
+`mayor/rig`, then pick "Yes, I trust this folder". Avoid editing
+`.claude.json` by hand while Claude sessions are running, because they rewrite
+the file.
+
 ### Git authentication issues
 
 Ensure SSH keys or credentials are configured:
