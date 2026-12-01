@@ -1171,7 +1171,8 @@ treat a fresh session as costly: every handoff pays for a new session plus
 `gt prime`. Continuing is the default.
 
 **Context is HIGH (hand off at loop-or-exit) only if any of these hold:**
-- You have completed about 20 patrol cycles in this session
+- You have completed about 20 patrol cycles in this session (track this as
+  `patrol_count` in `deacon/state.json`, as the Deacon role context describes)
 - This cycle included an extraordinary action: processing a LIFECYCLE request,
   remediating a down agent, handling an escalation, or anything else that
   consumed significant context
@@ -1282,5 +1283,5 @@ gt handoff -s "Deacon patrol handoff" -m "<observations>"
 **NOTE (gt-058d)**: `gt handoff` enforces a minimum 2-minute cooldown between
 handoffs, sleeping until it expires. This prevents tight restart loops.
 
-**IMPORTANT**: You must either report and loop (context LOW) or exit (context HIGH).
-Never leave the session idle without work on your hook."""
+**IMPORTANT**: You must either report and loop (context LOW) or report and hand
+off (context HIGH). Never leave the session idle at the prompt."""
