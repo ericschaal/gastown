@@ -2181,38 +2181,60 @@ func (t *Tmux) AcceptBypassPermissionsWarning(session string) error {
 	return nil
 }
 
-// DismissStartupDialogsBlind sends the key sequences needed to dismiss all
-// known Claude Code startup dialogs without screen-scraping pane content.
-// This avoids coupling to third-party TUI strings that can change with any update.
+// DismissVisibleStartupDialog dismisses a startup dialog only if one is
+// visibly blocking the agent pane, and sends only the keys for that dialog:
+//   - Workspace trust dialog: Enter (the safe "trust" option is pre-selected)
+//   - Bypass permissions warning: Down, then Enter ("Yes, I accept")
 //
-// The sequence handles (in order):
-//  1. Workspace trust dialog — Enter (option 1 "Yes, I trust this folder" is pre-selected)
-//  2. Bypass permissions warning — Down+Enter (select "Yes, I accept" then confirm)
-//
-// Safe to call on sessions where no dialog is showing: Enter sends a blank input
-// to an idle Claude prompt (harmless for a stalled session), and Down+Enter either
-// does nothing or sends another blank input.
-//
-// This is intended for remediation of stalled sessions detected via structured
-// signals (session age + activity). For startup-time dialog handling where
-// precision matters, use AcceptStartupDialogs instead.
-func (t *Tmux) DismissStartupDialogsBlind(session string) error {
-	// Step 1: Send Enter to dismiss trust dialog (if present)
-	if _, err := t.run("send-keys", "-t", session, "Enter"); err != nil {
-		return fmt.Errorf("sending Enter for trust dialog: %w", err)
-	}
-	time.Sleep(500 * time.Millisecond)
-
-	// Step 2: Send Down+Enter to dismiss bypass permissions dialog (if present)
-	if _, err := t.run("send-keys", "-t", session, "Down"); err != nil {
-		return fmt.Errorf("sending Down for bypass dialog: %w", err)
-	}
-	time.Sleep(200 * time.Millisecond)
-	if _, err := t.run("send-keys", "-t", session, "Enter"); err != nil {
-		return fmt.Errorf("sending Enter for bypass dialog: %w", err)
+// It returns the name of the dismissed dialog, or "" when no known dialog is
+// showing, in which case no keys are sent. If sending a key fails, the error
+// comes back with the dialog's name; a failed pane capture returns "". Never send keys blindly: in a
+// working Claude session, Down opens the background-task dialog and Enter can
+// submit queued composer text (gt-19c).
+func (t *Tmux) DismissVisibleStartupDialog(session string) (string, error) {
+	target := session
+	if pane, err := t.FindAgentPane(session); err == nil && pane != "" {
+		target = pane
 	}
 
-	return nil
+	content, err := t.CapturePane(target, 30)
+	if err != nil {
+		return "", fmt.Errorf("capturing pane: %w", err)
+	}
+
+	name, keys := startupDialogDismissKeys(content)
+	if name == "" {
+		return "", nil
+	}
+	for i, key := range keys {
+		if i > 0 {
+			time.Sleep(200 * time.Millisecond)
+		}
+		if _, err := t.run("send-keys", "-t", target, key); err != nil {
+			return name, fmt.Errorf("sending %s for %s: %w", key, name, err)
+		}
+	}
+	return name, nil
+}
+
+// startupDialogDismissKeys returns the dialog visible in content and the keys
+// that dismiss it, or ("", nil) if no dismissable startup dialog is blocking
+// the pane. A prompt rendered after the dialog text means the dialog is gone
+// (the text is just scrollback or tool output), so nothing is returned.
+func startupDialogDismissKeys(content string) (string, []string) {
+	name, blocked := containsBlockingStartupDialog(content)
+	if !blocked {
+		return "", nil
+	}
+	switch name {
+	case "workspace trust prompt":
+		return name, []string{"Enter"}
+	case "bypass permissions prompt":
+		return name, []string{"Down", "Enter"}
+	default:
+		// Other blockers (e.g. the Codex update prompt) need a human decision.
+		return "", nil
+	}
 }
 
 // GetPaneCommand returns the current command running in a pane.
@@ -2355,8 +2377,10 @@ func (t *Tmux) GetPanePID(target string) (string, error) {
 	return result, nil
 }
 
-// GetSessionActivity returns the last activity time for a session.
-// This is updated whenever there's any activity in the session (input/output).
+// GetSessionActivity returns tmux's session_activity time. tmux updates it
+// only on key input from an attached client: not on pane output and not on
+// send-keys. Do not use it to decide whether an agent is producing output;
+// use GetWindowActivity for that.
 func (t *Tmux) GetSessionActivity(session string) (time.Time, error) {
 	out, err := t.run("display-message", "-t", session, "-p", "#{session_activity}")
 	if err != nil {
@@ -2366,6 +2390,28 @@ func (t *Tmux) GetSessionActivity(session string) (time.Time, error) {
 	timestamp, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("parsing session activity: %w", err)
+	}
+	return time.Unix(timestamp, 0), nil
+}
+
+// GetWindowActivity returns the last output time of the window holding the
+// target: a pane ID (e.g. "%5") or a session name, which resolves to the
+// session's first window, where the agent runs. tmux advances window_activity
+// whenever a pane in the window writes output, so it shows a working agent
+// as active even when nobody has typed into the session.
+func (t *Tmux) GetWindowActivity(target string) (time.Time, error) {
+	tmuxTarget := target
+	if !strings.HasPrefix(target, "%") {
+		tmuxTarget = target + ":^"
+	}
+	out, err := t.run("display-message", "-t", tmuxTarget, "-p", "#{window_activity}")
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	timestamp, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parsing window activity: %w", err)
 	}
 	return time.Unix(timestamp, 0), nil
 }

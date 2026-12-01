@@ -32,18 +32,28 @@ States:
 Examples:
   gt heartbeat --state=stuck "blocked on auth issue"
   gt heartbeat --state=idle
-  gt heartbeat --state=working`,
+  gt heartbeat --state=working
+  gt heartbeat --refresh       # timestamp only; keeps state (polecat PostToolUse hook)`,
 	RunE: runHeartbeat,
 }
 
-var heartbeatState string
+var (
+	heartbeatState   string
+	heartbeatRefresh bool
+)
 
 func init() {
 	rootCmd.AddCommand(heartbeatCmd)
 	heartbeatCmd.Flags().StringVar(&heartbeatState, "state", "working", "Agent state (working, idle, exiting, stuck)")
+	heartbeatCmd.Flags().BoolVar(&heartbeatRefresh, "refresh", false, "Refresh the timestamp only, keeping the reported state; silent, always exits 0")
 }
 
 func runHeartbeat(cmd *cobra.Command, args []string) error {
+	if heartbeatRefresh {
+		refreshPolecatHeartbeat()
+		return nil
+	}
+
 	sessionName := os.Getenv("GT_SESSION")
 	if sessionName == "" {
 		return fmt.Errorf("GT_SESSION not set (not running in a Gas Town session)")
@@ -126,4 +136,22 @@ func syncDeaconAgentBeadHeartbeat(townRoot string) {
 		}
 	}
 	_ = updateAgentHeartbeat(agentBead, beadsDir)
+}
+
+// refreshPolecatHeartbeat backs `gt heartbeat --refresh`, which the polecat
+// PostToolUse hook runs after every tool call. It keeps the heartbeat fresh
+// while a polecat works between gt commands, so the witness does not treat a
+// busy polecat as stalled (gt-19c). It runs on every tool call, so it prints
+// nothing and ignores every failure. It does not fire during a single long
+// tool call or model turn; stall detection also checks pane output for that.
+func refreshPolecatHeartbeat() {
+	sessionName := os.Getenv("GT_SESSION")
+	if sessionName == "" || !strings.Contains(os.Getenv("GT_ROLE"), "polecat") {
+		return
+	}
+	townRoot := detectTownRootFromCwd()
+	if townRoot == "" {
+		return
+	}
+	polecat.RefreshSessionHeartbeat(townRoot, sessionName)
 }

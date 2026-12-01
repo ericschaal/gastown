@@ -93,6 +93,7 @@ var branchCheckExemptCommands = map[string]bool{
 	"git-init":    true, // Git setup
 	"upgrade":     true, // Post-install migration
 	"scheduler":   true, // Daemon hot path; scheduler handles beads internally
+	"heartbeat":   true, // Polecat PostToolUse hot path (gt heartbeat --refresh)
 }
 
 // persistentPreRun runs before every command.
@@ -152,7 +153,11 @@ func persistentPreRun(cmd *cobra.Command, args []string) error {
 	// This is best-effort and non-blocking — the heartbeat file signals that the agent
 	// is alive and actively running gt commands. Used by isSessionProcessDead to
 	// determine liveness without PID signal probing.
-	touchPolecatHeartbeat()
+	// gt heartbeat writes the heartbeat itself; touching it here first would
+	// reset an "exiting" or "stuck" state that --refresh must keep (gt-19c).
+	if cmd != heartbeatCmd {
+		touchPolecatHeartbeat()
+	}
 
 	// Skip beads check for exempt commands
 	if beadsExempt || isRoleCommand(cmd) {

@@ -783,6 +783,41 @@ func TestComputeExpectedPolecatsKeepUserPromptMailCheck(t *testing.T) {
 	}
 }
 
+// gt-19c: polecats refresh their heartbeat after every tool call so a busy
+// polecat does not look stalled to the witness. Other roles do not.
+func TestComputeExpectedPolecatsRefreshHeartbeatPostToolUse(t *testing.T) {
+	tmpDir := t.TempDir()
+	setTestHome(t, tmpDir)
+
+	hasRefresh := func(cfg *HooksConfig) bool {
+		for _, entry := range cfg.PostToolUse {
+			for _, h := range entry.Hooks {
+				if entry.Matcher == "" && strings.HasSuffix(h.Command, " heartbeat --refresh") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	cfg, err := ComputeExpected("polecats")
+	if err != nil {
+		t.Fatalf("ComputeExpected(polecats): %v", err)
+	}
+	if !hasRefresh(cfg) {
+		t.Errorf("polecats PostToolUse should run gt heartbeat --refresh, got %+v", cfg.PostToolUse)
+	}
+	for _, target := range []string{"crew", "witness", "mayor"} {
+		cfg, err := ComputeExpected(target)
+		if err != nil {
+			t.Fatalf("ComputeExpected(%s): %v", target, err)
+		}
+		if hasRefresh(cfg) {
+			t.Errorf("%s should not get the polecat heartbeat refresh hook", target)
+		}
+	}
+}
+
 // TestComputeExpectedBuiltinPlusOnDisk verifies that on-disk overrides layer
 // on top of built-in defaults rather than replacing them.
 func TestComputeExpectedBuiltinPlusOnDisk(t *testing.T) {
