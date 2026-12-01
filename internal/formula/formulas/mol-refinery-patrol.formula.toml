@@ -747,24 +747,54 @@ Then skip to Step 4 (archive mail) and continue patrol.
 
 **If CI checks PASS:**
 
-**Step 1.7 (pr only): CHECK REVIEW APPROVAL STATUS (gas-fk4)**
+**Step 1.7 (pr only): CHECK REVIEW STATUS (gas-fk4, gt-47w)**
 
-⚠️ **DO NOT merge a PR that has not been explicitly approved.**
-Plain review comments (COMMENTED) are NOT approval. Only an explicit
-"APPROVED" reviewDecision allows the merge to proceed.
+**Config: require_review = {{require_review}}**
+
+The `require_review` config decides whether an approving review is required.
+When it is `false` (the default), a PR with green CI and a mergeable state goes
+straight to merge without waiting for a review. When it is `true`, only an
+explicit `APPROVED` reviewDecision allows the merge. Plain review comments
+(COMMENTED) are never approval. A changes-requested review blocks the merge in
+both modes.
+
+GitHub only fills `reviewDecision` when branch protection requires reviews; on
+other repos it is empty even after a reviewer requests changes. So also count
+changes-requested reviews in `latestReviews`, and treat either signal as
+CHANGES_REQUESTED.
+
+`mergeable` is computed lazily and often reads `UNKNOWN` on the first query, so
+re-query a few times before giving up.
 
 ```bash
 REVIEW_DECISION=$(gh pr view "$PR_URL" --repo "$REPO_URL" --json reviewDecision -q '.reviewDecision')
-echo "Review decision: $REVIEW_DECISION"
+CHANGES_REQ=$(gh pr view "$PR_URL" --repo "$REPO_URL" --json latestReviews -q '[.latestReviews[] | select(.state=="CHANGES_REQUESTED")] | length')
+if [ "$REVIEW_DECISION" = "CHANGES_REQUESTED" ] || [ "${CHANGES_REQ:-0}" -gt 0 ]; then
+  REVIEW_DECISION=CHANGES_REQUESTED
+fi
+MERGEABLE=$(gh pr view "$PR_URL" --repo "$REPO_URL" --json mergeable -q '.mergeable')
+for i in 1 2 3 4 5; do
+  [ "$MERGEABLE" != "UNKNOWN" ] && break
+  sleep 5
+  MERGEABLE=$(gh pr view "$PR_URL" --repo "$REPO_URL" --json mergeable -q '.mergeable')
+done
+echo "Review decision: $REVIEW_DECISION  Mergeable: $MERGEABLE"
 ```
 
-| reviewDecision | Action |
-|----------------|--------|
-| `APPROVED` | Proceed to merge |
-| `CHANGES_REQUESTED` | Send FIX_NEEDED to polecat (reviewer rejected), skip merge |
-| `REVIEW_REQUIRED` or empty | PR has not been reviewed yet — skip merge, leave PR open |
+| reviewDecision | require_review = false | require_review = true |
+|----------------|------------------------|-----------------------|
+| `CHANGES_REQUESTED` | Send FIX_NEEDED, skip merge | Send FIX_NEEDED, skip merge |
+| `APPROVED` | Proceed to merge | Proceed to merge |
+| `REVIEW_REQUIRED` or empty | Proceed to merge | Skip merge, leave PR open (escalate if self-authored, see below) |
 
-**If CHANGES_REQUESTED:**
+Before merging in either mode, `MERGEABLE` must be `MERGEABLE`:
+- `CONFLICTING`: do NOT merge. Leave the PR and the MR bead open, archive
+  MERGE_READY, clean up the temp branch, and skip to loop-check. The next
+  patrol's merge rehearsal detects the conflict and handles it.
+- `UNKNOWN` (still, after the re-queries): Do NOT merge; leave everything
+  open and skip to loop-check so a later patrol retries.
+
+**If CHANGES_REQUESTED (both modes):**
 ```bash
 gt mail send <rig>/polecats/<polecat-name> -s "FIX_NEEDED <polecat-name>" --stdin <<'BODY'
 Branch: <branch>
@@ -777,19 +807,44 @@ BODY
 ```
 Clean up temp branch, archive MERGE_READY, skip to loop-check.
 
-**If REVIEW_REQUIRED or empty (not yet reviewed):**
-Do NOT merge. Do NOT close. Do NOT send FIX_NEEDED. Leave the PR open
-for human review. Archive the MERGE_READY mail — the PR will be picked
-up on a future patrol cycle if/when it gets approved.
-Clean up temp branch and skip to loop-check.
+**If REVIEW_REQUIRED or empty and require_review = false:**
+No review is required. Proceed to merge (below).
 
-**If APPROVED:**
+**If REVIEW_REQUIRED or empty and require_review = true (not yet reviewed):**
+Do NOT merge. Do NOT close. Do NOT send FIX_NEEDED. Leave the PR open
+for human review.
+
+First check whether the PR was opened by the same GitHub account the
+refinery's `gh` is logged in as. GitHub forbids approving your own PR, so a
+self-authored PR can never reach APPROVED and would wait forever. Escalate it
+instead of waiting silently:
+```bash
+PR_AUTHOR=$(gh pr view "$PR_URL" --repo "$REPO_URL" --json author -q '.author.login')
+GH_LOGIN=$(gh api user -q '.login')
+PR_NUMBER=$(gh pr view "$PR_URL" --repo "$REPO_URL" --json number -q '.number')
+if [ -n "$PR_AUTHOR" ] && [ "$PR_AUTHOR" = "$GH_LOGIN" ]; then
+  gt escalate "Refinery: PR ${PR_URL} needs approval but cannot be approved (self-authored)" \\
+    --severity high --source refinery:<rig> \\
+    --fingerprint "refinery:self-authored-pr:<rig>:${PR_NUMBER}" \\
+    --related <mr-bead-id> \\
+    --reason "require_review=true, but the PR was opened by ${GH_LOGIN}, the same gh account the refinery uses. GitHub forbids self-approval, so this PR can never reach APPROVED. Have a different account approve it, or set merge_queue.require_review=false for this rig."
+fi
+```
+The fingerprint keeps later patrol cycles from filing the same escalation again.
+
+Then archive the MERGE_READY mail. The PR will be picked up on a future patrol
+cycle if/when it gets approved. Clean up temp branch and skip to loop-check.
+
+**If APPROVED, or REVIEW_REQUIRED/empty with require_review = false (and MERGEABLE):**
 Merge the PR:
 ```bash
 gh pr merge "$PR_URL" --repo "$REPO_URL" --merge
 ```
 
-If merge fails (conflict, branch protection), debug and retry.
+If merge fails (conflict, branch protection), debug and retry. If GitHub branch
+protection itself requires an approving review that the PR lacks, do NOT bypass
+it (no `--admin`): leave the PR open and follow the require_review = true path
+above, including the self-authored escalation check.
 
 ⚠️ **STOP HERE - DO NOT PROCEED UNTIL THE PR IS ACTUALLY MERGED ON GITHUB**
 
