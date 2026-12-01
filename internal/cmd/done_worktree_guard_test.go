@@ -298,6 +298,36 @@ func TestIsDoneCommand(t *testing.T) {
 	}
 }
 
+// gt-6dq: only top-level `gt done` is polecat completion; nested "done"
+// subcommands must not trip the polecat-only guard.
+func TestIsDoneCommandRealTree(t *testing.T) {
+	if !isDoneCommand(doneCmd) {
+		t.Fatal("gt done should be detected")
+	}
+	for _, args := range [][]string{
+		{"dog", "done"},
+		{"mol", "step", "done"},
+		{"wl", "done"},
+	} {
+		cmd, _, err := rootCmd.Find(args)
+		if err != nil {
+			t.Fatalf("find %v: %v", args, err)
+		}
+		if cmd.Name() != "done" {
+			t.Fatalf("find %v resolved to %q, want a done subcommand", args, cmd.CommandPath())
+		}
+		if isDoneCommand(cmd) {
+			t.Errorf("%s should not be treated as gt done", cmd.CommandPath())
+		}
+		if isDoneInvocation(args) {
+			t.Errorf("isDoneInvocation(%v) = true, want false", args)
+		}
+	}
+	if !isDoneInvocation([]string{"done"}) {
+		t.Error("isDoneInvocation([done]) = false, want true")
+	}
+}
+
 func TestPersistentPreRunDoneRejectsBeforeRegistryFallback(t *testing.T) {
 	townRoot, _ := setupDoneGuardWorktree(t, "nested", "shiny")
 	initDoneGuardGitRepo(t, townRoot)
